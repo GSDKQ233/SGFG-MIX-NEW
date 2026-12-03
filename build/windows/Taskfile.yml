@@ -52,7 +52,7 @@ tasks:
         vars:
           ARCH: '{{.ARCH}}'
       - '{{if eq .OBFUSCATED "true"}}garble {{.GARBLE_ARGS}} build{{else}}go build{{end}} {{.BUILD_FLAGS}} -o "{{.BIN_DIR}}/{{.APP_NAME}}.exe"'
-      - cmd: 'powershell -NoProfile -File build/windows/build-driver-helper.ps1 -OutputDirectory "{{.BIN_DIR}}" -Architecture "{{.ARCH | default ARCH}}"'
+      - cmd: 'powershell -NoProfile -File build/windows/build-driver-helper.ps1 -OutputDirectory "{{.BIN_DIR}}" -Architecture "{{.ARCH | default ARCH}}" {{if has "sgfg_tun_lab" (splitList "," (.EXTRA_TAGS | default ""))}}-TunLab{{end}}'
         platforms: [windows]
       - cmd: 'powershell -NoProfile -File build/windows/stage-sockfilter.ps1 -OutputDirectory "{{.BIN_DIR}}/sockfilter" -Architecture "{{.ARCH | default ARCH}}"'
         platforms: [windows]

@@ -15,6 +15,7 @@ const (
 )
 
 type Node struct {
+	Security      OMHYSecurityPolicy
 	Name          string
 	Host          string
 	Password      string
@@ -66,10 +67,12 @@ const (
 )
 
 type Selection struct {
-	Transport Transport
-	Node      Node
-	Label     string
-	Port      int
+	// Local floor independent of the selected node or any imported profile.
+	SecurityFloor OMHYSecurityPolicy
+	Transport     Transport
+	Node          Node
+	Label         string
+	Port          int
 }
 
 func NodeByName(name string) (Node, bool) {
@@ -86,17 +89,21 @@ func SelectNode(t Transport) (Selection, error) {
 }
 
 func SelectNodeExcluding(t Transport, exclude map[string]bool) (Selection, error) {
+	return selectNodeExcludingFrom(Nodes, t, exclude)
+}
+
+func selectNodeExcludingFrom(nodes []Node, t Transport, exclude map[string]bool) (Selection, error) {
 	if !t.Valid() {
 		return Selection{}, fmt.Errorf("unknown transport: %s", t)
 	}
 	var candidates []Node
-	for _, n := range Nodes {
-		if !exclude[n.Name] {
+	for _, n := range nodes {
+		if !exclude[n.Name] && validNode(t, n) {
 			candidates = append(candidates, n)
 		}
 	}
 	if len(candidates) == 0 {
-		return Selection{}, fmt.Errorf("no nodes available")
+		return Selection{}, fmt.Errorf("没有可用的已配置节点")
 	}
 	n, err := rand.Int(rand.Reader, big.NewInt(int64(len(candidates))))
 	if err != nil {
@@ -105,7 +112,26 @@ func SelectNodeExcluding(t Transport, exclude map[string]bool) (Selection, error
 	return BuildSelection(t, candidates[n.Int64()])
 }
 
+// A public checkout intentionally ships with blank node entries. Never pass
+// one to the latency probe, resolver, listener or reconnect loop.
+func validNode(t Transport, n Node) bool {
+	if !t.Valid() || strings.TrimSpace(n.Name) == "" || strings.TrimSpace(n.Host) == "" || n.Password == "" {
+		return false
+	}
+	if _, err := n.Security.normalized(); err != nil {
+		return false
+	}
+	b := (Selection{Transport: t, Node: n}).BlinkConfig()
+	return b.validate() == nil
+}
+
 func BuildSelection(t Transport, node Node) (Selection, error) {
+	if !t.Valid() {
+		return Selection{}, fmt.Errorf("unknown transport: %s", t)
+	}
+	if !validNode(t, node) {
+		return Selection{}, fmt.Errorf("节点配置不完整或无效")
+	}
 	var err error
 	sel := Selection{Transport: t, Node: node}
 	switch t {

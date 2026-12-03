@@ -41,6 +41,9 @@ func NewPersistentManager() *Manager {
 // Called before the manager is exposed to other goroutines.
 func (m *Manager) loadSettings(path string) error {
 	m.settingsPath = path
+	if _, e := os.Lstat(path + ".tun-hold"); e == nil || !errors.Is(e, os.ErrNotExist) {
+		m.tunQuarantine = true
+	}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

@@ -3,6 +3,11 @@ param(
     [string]$Architecture = "amd64"
 )
 $ErrorActionPreference = "Stop"
+# A source-only release must not silently pick up a private SDK from a developer's tree.
+if ($env:SGFG_STAGE_LICENSED_SOCKFILTER -ne "1") {
+    Write-Host "Optional licensed NetFilter assets are not staged by default."
+    exit 0
+}
 if ($Architecture -ne "amd64") {
     Write-Host "SockFilter integration is x64 only; normal proxy build is unchanged."
     exit 0

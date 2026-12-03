@@ -1,10 +1,11 @@
 # Third-party notices
 
-SGFG v12 uses oh-my-hysteria core/extras and its local QUIC fork at commit
-`22b2f02784138663c13e1a0e9e0a06c5dc202dbf`:
+The Windows GUI on this branch uses oh-my-hysteria **v1.4.0** core/extras
+and the QUIC fork in the same source snapshot at commit
+`a532ac9acb19b06ff6e7d729686841f7d314ac0b`:
 https://github.com/zjl88858/oh-my-hysteria
 
-Retain the complete original notices in `third_party/oh-my-hysteria/LICENSE.md`,
+Retain the complete original notices in `LICENSE.md`, `core/LICENSE.md`, `extras/LICENSE.md`,
 `LICENSE-THIRD-PARTY.md`, `third_party/quic-go/LICENSE`,
 `third_party/tquic/LICENSE`, and `third_party/geodesic/LICENSE-kcc` and
 `LICENSE-ucp`. Paths in this paragraph are relative to the OMHY snapshot.
@@ -14,7 +15,12 @@ MIT; the TQUIC COPA adaptation retains Apache-2.0; Geodesic adaptations retain
 the elected KCC BSD license and UCP MIT. Selecting only COPA in the application
 does not remove the upstream code's license obligations. No Rust controller or
 kernel congestion module is built. The native Windows build copies all of
-these notices into the executable distribution's `licenses/` directory.
+these OMHY notices into the build's `licenses/` directory. This by itself does
+**not** clear the program or installer for binary distribution. A source build
+uses external modules under their own terms. The complete `app` CLI and its
+sing-tun dependency are not linked into this GUI; any separately obtained
+routing engine, native driver, or SDK must be reviewed independently. See
+[transport build and release scope](build/TRANSPORT.md).
 
 ## GOST (local SS relay only)
 

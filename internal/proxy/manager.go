@@ -80,7 +80,14 @@ type Manager struct {
 	settingsErr  error
 	passwordKey  func() ([]byte, error)
 
-	emit func(name string, data ...any)
+	// TUN is explicit per session; a failed helper never falls back to a system proxy.
+	tun                       *filterhelper.Client
+	tunHealth                 *tunHealth
+	tunQuarantine             bool
+	probes                    int
+	memPolicy, previousPolicy string
+	memFloor                  core.OMHYSecurityPolicy
+	emit                      func(name string, data ...any)
 }
 
 func NewManager() *Manager {
@@ -156,6 +163,12 @@ func (m *Manager) emitState() {
 
 func (m *Manager) SelectTransport(transport string) SelectResult {
 	m.mu.Lock()
+	if m.tun != nil || m.tunQuarantine {
+		m.mu.Unlock()
+		return SelectResult{Err: "TUN 接管/隔离期间禁止外部节点探测"}
+	}
+	m.probes++
+	defer func() { m.mu.Lock(); m.probes--; m.mu.Unlock() }()
 	if m.state != StateIdle {
 		m.mu.Unlock()
 		return SelectResult{Err: "已连接状态下无法切换传输"}
@@ -257,6 +270,12 @@ func pingWithRetry(host string, timeoutMs, attempts int) (int, error) {
 
 func (m *Manager) PingSelected() PingResult {
 	m.mu.Lock()
+	if m.tun != nil || m.tunQuarantine {
+		m.mu.Unlock()
+		return PingResult{Err: "TUN 接管/隔离期间禁止 ICMP 探测"}
+	}
+	m.probes++
+	defer func() { m.mu.Lock(); m.probes--; m.mu.Unlock() }()
 	sel := m.sel
 	m.mu.Unlock()
 	if sel == nil {
@@ -279,6 +298,9 @@ func (m *Manager) Connect() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.tunQuarantine {
+		return errors.New("请先检查并显式解除上次 TUN 隔离")
+	}
 	if m.state != StateIdle {
 		return errors.New("already connected")
 	}
@@ -400,6 +422,9 @@ func (m *Manager) watchFilter(filter *filterhelper.Client) {
 }
 
 func (m *Manager) disconnectLocked() error {
+	if m.tun != nil {
+		return m.stopTUNLocked()
+	}
 	if m.state != StateConnected {
 		return errors.New("not connected")
 	}
@@ -460,6 +485,9 @@ func (m *Manager) closeProxyLocked() {
 func (m *Manager) StartRelay(port int, password string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.tun != nil || m.tunQuarantine {
+		return errors.New("TUN 模式不开放局域网中继")
+	}
 	if m.state != StateConnected {
 		return errors.New("建立连接后才可以开启SS中继")
 	}
@@ -547,6 +575,13 @@ func (m *Manager) statusLocked() StatusInfo {
 	if m.state == StateConnected {
 		info.State = "connected"
 	}
+	if m.tun != nil {
+		info.Transport = "tun"
+		info.NodeLabel = "TUN 已启动 · 上游与流量需另验"
+		info.Method = "tun"
+		info.ListenAddr = "127.0.0.1"
+		return info
+	}
 	if m.sel != nil {
 		info.Transport = string(m.sel.Transport)
 		info.NodeLabel = m.sel.Label
@@ -571,6 +606,14 @@ func (m *Manager) statusLocked() StatusInfo {
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.tun != nil {
+		m.closeProxyLocked()
+		m.tun.Abort()
+		m.tun = nil
+		m.tunHealth = nil
+		m.tunQuarantine = true
+		return
+	}
 	if m.filter != nil {
 		if err := m.filter.Close(); err != nil {
 			m.log("error", fmt.Sprintf("退出时清理进程驱动失败: %v", err))

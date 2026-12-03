@@ -1,6 +1,7 @@
 param(
     [string]$OutputDirectory = "bin",
-    [string]$Architecture = "amd64"
+    [string]$Architecture = "amd64",
+    [switch]$TunLab
 )
 $ErrorActionPreference = "Stop"
 if ($Architecture -ne "amd64") {
@@ -24,7 +25,9 @@ try {
     $env:GOOS = "windows"
     $env:GOARCH = "amd64"
     $env:CGO_ENABLED = "0"
-    & go build -trimpath -buildvcs=false -ldflags='-w -s -H windowsgui' -o (Join-Path $OutputDirectory "sgfg-driver-helper.exe") ./cmd/sgfg-driver-helper
+    $tags = @()
+    if ($TunLab) { $tags += '-tags=sgfg_tun_lab' }
+    & go build @tags -trimpath -buildvcs=false -ldflags='-w -s -H windowsgui' -o (Join-Path $OutputDirectory "sgfg-driver-helper.exe") ./cmd/sgfg-driver-helper
     if ($LASTEXITCODE -ne 0) { throw "Helper build failed" }
 } finally {
     if (Test-Path -LiteralPath $resource) { Remove-Item -LiteralPath $resource }

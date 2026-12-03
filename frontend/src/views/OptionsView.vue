@@ -7,12 +7,14 @@ import { showToast } from '../toast'
 import CandyToggle from '../components/CandyToggle.vue'
 import CandyInput from '../components/CandyInput.vue'
 import ModalDialog from '../components/ModalDialog.vue'
+import TunPanel from '../components/TunPanel.vue'
 import TitleBar from '../components/TitleBar.vue'
 
 const connected = ref(false)
 const section = ref('general')
 const sections = [
   { key: 'general', label: '常规' },
+  { key: 'tun', label: 'TUN 分流' },
   { key: 'process', label: '进程代理' },
   { key: 'relay', label: '局域网中继' },
 ]
@@ -265,6 +267,7 @@ onMounted(async () => {
         <div v-if="unsaved && !saving" class="action-row"><button class="save-processes" :disabled="!ready || connected" @click="onPortCommit">保存设置</button><button class="save-processes secondary" @click="discardDraft">撤销修改</button></div>
       </section>
 
+      <TunPanel v-if="section === 'tun'" class="card panel" />
       <section v-show="section === 'process'" class="card panel" aria-label="进程代理">
         <CandyToggle v-model="optProcessProxy" label="启用进程代理" :disabled="!ready || saving || connected" @change="onProcessProxyChange" />
         <label class="field-label" for="process-names">进程文件名</label>

@@ -5,6 +5,31 @@
 // @ts-ignore: Unused imports
 import { Create as $Create } from "@wailsio/runtime";
 
+/**
+ * OMHYSecurityPolicy expresses requirements, not observed handshake results.
+ * The zero value preserves upstream compatibility and normal certificate checks.
+ * PQC key exchange and the server leaf's signature key are independent.
+ */
+export class OMHYSecurityPolicy {
+    "requirePQC"?: boolean;
+    "pqcGroup"?: string;
+    "requireMLDSA"?: boolean;
+
+    /** Creates a new OMHYSecurityPolicy instance. */
+    constructor($$source: Partial<OMHYSecurityPolicy> = {}) {
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new OMHYSecurityPolicy instance from a string or object.
+     */
+    static createFrom($$source: any = {}): OMHYSecurityPolicy {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new OMHYSecurityPolicy($$parsedSource as Partial<OMHYSecurityPolicy>);
+    }
+}
+
 export class TrafficSnapshot {
     "upload": number;
     "download": number;

@@ -21,6 +21,7 @@ type blinkConnFactory struct {
 	mu      sync.Mutex
 	closed  bool
 	options obfs.BlinkOptions
+	pin     *tunUplink // nil for every legacy (non-TUN) client
 	conns   map[*ownedUDPSocket]struct{}
 }
 
@@ -41,13 +42,19 @@ func (c *ownedUDPSocket) Close() error {
 	return c.err
 }
 
-func (f *blinkConnFactory) New(net.Addr) (net.PacketConn, error) {
+func (f *blinkConnFactory) New(peer net.Addr) (net.PacketConn, error) {
 	f.mu.Lock()
 	if f.closed {
 		f.mu.Unlock()
 		return nil, net.ErrClosed
 	}
-	u, err := net.ListenUDP("udp", nil)
+	var u *net.UDPConn
+	var err error
+	if f.pin != nil {
+		u, err = f.pin.open(peer)
+	} else {
+		u, err = net.ListenUDP("udp", nil)
+	}
 	if err != nil {
 		f.mu.Unlock()
 		return nil, err
@@ -68,7 +75,11 @@ func (f *blinkConnFactory) New(net.Addr) (net.PacketConn, error) {
 	for _, c := range previous {
 		c.Close()
 	}
-	wrapped, err := obfs.WrapPacketConnBlink(owned, f.options)
+	var raw net.PacketConn = owned
+	if f.pin != nil {
+		raw = &tunPeerPacketConn{PacketConn: owned, peer: f.pin.peer}
+	}
+	wrapped, err := obfs.WrapPacketConnBlink(raw, f.options)
 	if err != nil {
 		owned.Close()
 		return nil, err
@@ -124,12 +135,16 @@ func omhyConfig(ctx context.Context, sel Selection, port int, factory *blinkConn
 	if err != nil {
 		return nil, err
 	}
-	return &omclient.Config{
+	return makeOMHYConfig(sel, addr, factory)
+}
+
+func makeOMHYConfig(sel Selection, addr *net.UDPAddr, factory *blinkConnFactory) (*omclient.Config, error) {
+	return configWithSecurity(sel, &omclient.Config{
 		ServerAddr: addr, Auth: sel.Node.Password, ConnFactory: factory,
 		TLSConfig:        omclient.TLSConfig{ServerName: sel.Node.Host},
 		CongestionConfig: omclient.CongestionConfig{Type: "copa"},
 		// No bandwidth override: do not negotiate Brutal instead of COPA.
-	}, nil
+	})
 }
 
 // The upstream reconnect wrapper serializes calls to this closure. A fresh
@@ -171,6 +186,21 @@ func StartOMHY(sel Selection, method, listenAddr string, listenPort int, traffic
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	configFunc := omhyConfigSource(ctx, sel, factory)
+	serve := func(conn net.Conn, client omclient.Client) {
+		if method == "socks5" {
+			handleSocks5(conn, client)
+		} else {
+			handleHTTP(conn, client)
+		}
+	}
+	return startOMHYListener(cancel, factory, configFunc, func() (net.Listener, error) {
+		return net.Listen("tcp", net.JoinHostPort(listenAddr, strconv.Itoa(listenPort)))
+	}, serve, traffic, log)
+}
+
+// Shared ownership/teardown only. Each entry point supplies its own listener,
+// request protocol and reconnect source; authenticated TUN cannot fall back.
+func startOMHYListener(cancel context.CancelFunc, factory *blinkConnFactory, configFunc func() (*omclient.Config, error), listen func() (net.Listener, error), serve func(net.Conn, omclient.Client), traffic *Traffic, log func(string, string)) (*OMHYInstance, error) {
 	client, err := omclient.NewReconnectableClient(configFunc, func(_ omclient.Client, info *omclient.HandshakeInfo, count int) {
 		if log != nil {
 			log("info", fmt.Sprintf("OMHY 已连接 #%d: %s · COPA / Blink · UDP=%v", count, info.ServerAddr, info.UDPEnabled))
@@ -181,7 +211,7 @@ func StartOMHY(sel Selection, method, listenAddr string, listenPort int, traffic
 		factory.Close()
 		return nil, err
 	}
-	ln, err := net.Listen("tcp", net.JoinHostPort(listenAddr, strconv.Itoa(listenPort)))
+	ln, err := listen()
 	if err != nil {
 		cancel()
 		factory.Close()
@@ -193,11 +223,11 @@ func StartOMHY(sel Selection, method, listenAddr string, listenPort int, traffic
 		inst.client = &trafficHyClient{Client: client, traffic: traffic}
 	}
 	inst.wg.Add(1)
-	go inst.acceptLoop(method)
+	go inst.acceptLoop(serve)
 	return inst, nil
 }
 
-func (h *OMHYInstance) acceptLoop(method string) {
+func (h *OMHYInstance) acceptLoop(serve func(net.Conn, omclient.Client)) {
 	defer h.wg.Done()
 	for {
 		conn, err := h.listener.Accept()
@@ -216,11 +246,7 @@ func (h *OMHYInstance) acceptLoop(method string) {
 		go func() {
 			defer h.wg.Done()
 			defer func() { conn.Close(); h.mu.Lock(); delete(h.conns, conn); h.mu.Unlock() }()
-			if method == "socks5" {
-				handleSocks5(conn, h.client)
-			} else {
-				handleHTTP(conn, h.client)
-			}
+			serve(conn, h.client)
 		}()
 	}
 }

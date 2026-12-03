@@ -11,6 +11,18 @@ type filterSession interface{ Close() error }
 type startFilter func(int, []string, func(string, string), sockfilter.Options) (filterSession, error)
 
 func serve(conn connection, parentPID uint32, start startFilter) error {
+	return serveMode(conn, parentPID, start, nil)
+}
+
+type tunOp func(message) (tunSession, error)
+type tunSession interface {
+	Close() error
+	Abort() error
+	Done() <-chan struct{}
+	Err() error
+}
+
+func serveMode(conn connection, parentPID uint32, start startFilter, tun tunOp) error {
 	w := &wire{connection: conn}
 	defer conn.Close()
 	m, err := w.receive(10 * time.Second)
@@ -20,6 +32,14 @@ func serve(conn connection, parentPID uint32, start startFilter) error {
 	if err := validateStart(m); err != nil {
 		_ = w.send(message{Type: "error", Text: err.Error()})
 		return err
+	}
+	if m.Type == "tun-start" || m.Type == "tun-recover" {
+		if tun == nil {
+			err := errors.New("当前版本不支持 TUN 操作")
+			_ = w.send(message{Type: "error", Text: err.Error()})
+			return err
+		}
+		return serveTUN(w, m, tun)
 	}
 	// Bounded, non-blocking forwarding: driver callbacks must never wait for IPC.
 	logs := make(chan message, 128)

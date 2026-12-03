@@ -53,8 +53,9 @@ const optSocks5 = ref(false)
 const optAllowLan = ref(false)
 const optCustomPort = ref(0)
 const processProxyActive = ref(false)
+const tunActive = ref(false)
 const endpoint = computed(() => `${optAllowLan.value ? '0.0.0.0' : '127.0.0.1'}:${connected.value ? localPort.value : optCustomPort.value || 7788}`)
-const statusText = computed(() => connecting.value ? (connected.value ? '正在断开' : '正在连接') : connected.value ? '已连接' : scanning.value ? '正在选择节点' : '未连接')
+const statusText = computed(() => connecting.value ? (connected.value ? '正在断开' : '正在连接') : connected.value ? (tunActive.value ? 'TUN 已启动 · 流量待验' : '已连接') : scanning.value ? '正在选择节点' : '未连接')
 
 async function copyEndpoint() {
   try {
@@ -185,7 +186,7 @@ function openOptions() {
 let pingTimer: number | undefined
 
 async function refreshLatency() {
-  if (!nodeName.value) return
+  if (!nodeName.value || tunActive.value) return
   try {
     const res = await api.pingSelected()
     if (res.err) return
@@ -216,6 +217,7 @@ onMounted(async () => {
     void refreshTraffic()
     connected.value = s.state === 'connected'
     processProxyActive.value = s.processProxy
+    tunActive.value = s.transport === 'tun'
     if (s.localPort) localPort.value = s.localPort
     if (s.nodeLabel && connected.value) {
       nodeLabel.value = s.nodeLabel
@@ -243,6 +245,7 @@ onMounted(async () => {
     const s = await api.status()
     connected.value = s.state === 'connected'
     processProxyActive.value = s.processProxy
+    tunActive.value = s.transport === 'tun'
     if (s.localPort) localPort.value = s.localPort
     if (s.transport) {
       activeTransport.value = s.transport
@@ -318,7 +321,7 @@ onUnmounted(() => {
             <button class="copy-address" title="复制代理地址" aria-label="复制代理地址" @click="copyEndpoint">{{ endpoint }}<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="5" y="5" width="8" height="8" rx="2"/><path d="M10 3V2H2v8h1"/></svg></button>
           </div>
           <CandyButton class="connect-btn" :variant="connected ? 'danger' : 'primary'" :loading="connecting"
-            :disabled="!activeTransport || scanning" :aria-label="connecting ? statusText : connected ? '断开连接' : '建立连接'" @click="toggleConnect">
+            :disabled="(!activeTransport && !connected) || scanning" :aria-label="connecting ? statusText : connected ? '断开连接' : '建立连接'" @click="toggleConnect">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 3v9M6.3 5.8a8 8 0 1 0 11.4 0"/></svg>
             {{ connected ? '断开连接' : '建立连接' }}
           </CandyButton>

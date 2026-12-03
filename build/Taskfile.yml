@@ -1,14 +1,25 @@
 version: '3'
 
 tasks:
+  bootstrap:transport:
+    summary: Verify and prepare the exact OMHY v1.4.0 transport and its local QUIC fork
+    run: once
+    dir: '{{.ROOT_DIR}}'
+    cmds:
+      - cmd: python build/bootstrap_omhy.py
+        platforms: [windows]
+      - cmd: python3 build/bootstrap_omhy.py
+        platforms: [linux, darwin]
+
   go:mod:tidy:
-    summary: Runs `go mod tidy`
+    summary: Verify the committed Go dependency manifest without rewriting it
+    deps: [bootstrap:transport]
     internal: true
     # Universal/multi-arch builds invoke this concurrently from parallel deps;
     # two `go mod tidy` processes racing on go.mod can corrupt it (#4637).
     run: once
     cmds:
-      - go mod tidy
+      - go mod tidy -diff
 
   install:frontend:deps:
     summary: Install frontend dependencies
@@ -41,7 +52,7 @@ tasks:
       - sh: bun --version
         msg: "bun not found"
     cmds:
-      - bun install
+      - bun install --frozen-lockfile
 
   install:frontend:deps:pnpm:
     dir: frontend
@@ -174,8 +185,11 @@ tasks:
 
 
   generate:bindings:
-    summary: Generates bindings for the frontend
+    summary: Generates bindings for the frontend, using the target (not host) package graph
     run: once
+    env:
+      GOOS: '{{.GOOS | default OS}}'
+      GOARCH: '{{.ARCH | default ARCH}}'
     deps:
       - task: go:mod:tidy
     sources:
@@ -188,7 +202,7 @@ tasks:
     generates:
       - frontend/bindings/**/*
     cmds:
-      - wails3 generate bindings -f '{{.BUILD_FLAGS}}' -clean=true{{if eq .OBFUSCATED "true"}} -obfuscated{{end}} -ts -i
+      - wails3 generate bindings -f '{{.BUILD_FLAGS}}' -clean=true{{if eq .OBFUSCATED "true"}} -obfuscated{{end}} -ts
 
   generate:icons:
     summary: Generates Windows `.ico` and Mac `.icns` from an image; on macOS, `-iconcomposerinput appicon.icon -macassetdir darwin` also produces `Assets.car` from a `.icon` file (skipped on other platforms).

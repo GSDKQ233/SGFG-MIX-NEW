@@ -111,6 +111,13 @@ func (c *Client) heartbeat() {
 	}
 }
 
+// Abort drops IPC without an explicit stop request. A TUN helper keeps its guard armed.
+func (c *Client) Abort() {
+	if c != nil {
+		_ = c.w.Close()
+	}
+}
+
 func (c *Client) Close() error {
 	if c == nil {
 		return nil

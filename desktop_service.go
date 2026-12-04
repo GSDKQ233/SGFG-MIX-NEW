@@ -70,7 +70,7 @@ func (s *DesktopService) Dispatch(action string, payload string) (string, error)
 		return "", err
 	}
 	if len(payload) > 1000000 || !json.Valid([]byte(payload)) {
-		return "", errors.New("管理请求无效。")
+		return "", errors.New("请求格式不对，请重试。")
 	}
 	var node struct {
 		ID string `json:"id"`
@@ -98,7 +98,7 @@ func (s *DesktopService) Dispatch(action string, payload string) (string, error)
 			args = append(args, node.ID)
 		}
 	default:
-		return "", errors.New("未知的桌面操作。")
+		return "", errors.New("不支持这个操作。")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
@@ -112,20 +112,20 @@ func (s *DesktopService) Dispatch(action string, payload string) (string, error)
 	cmd.Stdout, cmd.Stderr = &out, &diag
 	if err = cmd.Run(); err != nil {
 		if ctx.Err() != nil {
-			return "", errors.New("桌面操作超时。")
+			return "", errors.New("服务没有及时响应，请稍后查看状态。")
 		}
 		message := strings.TrimSpace(diag.String())
 		if len(message) > 1100 {
 			message = message[:1100]
 		}
 		if message == "" {
-			message = fmt.Sprintf("操作未完成（%v）。", err)
+			message = fmt.Sprintf("操作没有完成：%v", err)
 		}
 		return "", errors.New(message)
 	}
 	if api || action == "status" {
 		if out.Len() > 2000000 || !json.Valid(out.Bytes()) {
-			return "", errors.New("桌面组件未返回有效数据。")
+			return "", errors.New("桌面服务返回的数据无法读取。")
 		}
 		return strings.TrimSpace(out.String()), nil
 	}

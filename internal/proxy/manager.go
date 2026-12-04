@@ -165,13 +165,13 @@ func (m *Manager) SelectTransport(transport string) SelectResult {
 	m.mu.Lock()
 	if m.tun != nil || m.tunQuarantine {
 		m.mu.Unlock()
-		return SelectResult{Err: "TUN 接管/隔离期间禁止外部节点探测"}
+		return SelectResult{Err: "TUN 运行或隔离期间不能探测节点"}
 	}
 	m.probes++
 	defer func() { m.mu.Lock(); m.probes--; m.mu.Unlock() }()
 	if m.state != StateIdle {
 		m.mu.Unlock()
-		return SelectResult{Err: "已连接状态下无法切换传输"}
+		return SelectResult{Err: "断开后才能切换传输方式"}
 	}
 	prev := ""
 	if m.sel != nil {
@@ -181,7 +181,7 @@ func (m *Manager) SelectTransport(transport string) SelectResult {
 
 	t := core.Transport(transport)
 	if !t.Valid() {
-		return SelectResult{Err: "请选择 omhy-direct 或 omhy-turtleor"}
+		return SelectResult{Err: "请选择直连或 Turtleor"}
 	}
 	tried := map[string]bool{prev: true}
 	var sel core.Selection
@@ -242,7 +242,7 @@ func (m *Manager) SelectTransport(transport string) SelectResult {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.state != StateIdle {
-		return SelectResult{Err: "已连接状态下无法切换传输"}
+		return SelectResult{Err: "断开后才能切换传输方式"}
 	}
 	m.sel = &sel
 
@@ -272,7 +272,7 @@ func (m *Manager) PingSelected() PingResult {
 	m.mu.Lock()
 	if m.tun != nil || m.tunQuarantine {
 		m.mu.Unlock()
-		return PingResult{Err: "TUN 接管/隔离期间禁止 ICMP 探测"}
+		return PingResult{Err: "TUN 运行或隔离期间不能 ping 节点"}
 	}
 	m.probes++
 	defer func() { m.mu.Lock(); m.probes--; m.mu.Unlock() }()
@@ -299,7 +299,7 @@ func (m *Manager) Connect() error {
 	defer m.mu.Unlock()
 
 	if m.tunQuarantine {
-		return errors.New("请先检查并显式解除上次 TUN 隔离")
+		return errors.New("上次 TUN 没有正常退出，请先在偏好设置里解除隔离")
 	}
 	if m.state != StateIdle {
 		return errors.New("already connected")
@@ -315,7 +315,7 @@ func (m *Manager) Connect() error {
 			return fmt.Errorf("检查系统代理失败: %w", err)
 		}
 		if on {
-			return errors.New("系统中仍有已启用的系统代理，请手动关闭后再启用进程代理，否则无法保证其余进程直连")
+			return errors.New("系统代理还开着，请先关掉再用进程代理，否则其他应用也会走代理")
 		}
 	}
 
@@ -413,7 +413,7 @@ func (m *Manager) watchFilter(filter *filterhelper.Client) {
 	if m.filter != filter || m.state != StateConnected {
 		return
 	}
-	reason := "进程代理 helper 意外停止，正在断开连接"
+	reason := "进程代理驱动意外停止，正在断开连接"
 	if err := filter.Err(); err != nil {
 		reason += ": " + err.Error()
 	}
@@ -436,7 +436,7 @@ func (m *Manager) disconnectLocked() error {
 		cleanupErr = m.filter.Close()
 		m.filter = nil
 		if cleanupErr != nil {
-			m.log("error", fmt.Sprintf("已断开连接，但进程驱动清理未完成: %v", cleanupErr))
+			m.log("error", fmt.Sprintf("已断开连接，但进程驱动没有卸载干净：%v", cleanupErr))
 		} else {
 			m.log("info", "进程代理已关闭，驱动已卸载")
 		}
@@ -489,7 +489,7 @@ func (m *Manager) StartRelay(port int, password string) error {
 		return errors.New("TUN 模式不开放局域网中继")
 	}
 	if m.state != StateConnected {
-		return errors.New("建立连接后才可以开启SS中继")
+		return errors.New("建立连接后才可以开启 SS 中继")
 	}
 	if m.relayOn {
 		return errors.New("relay already running")
@@ -577,7 +577,7 @@ func (m *Manager) statusLocked() StatusInfo {
 	}
 	if m.tun != nil {
 		info.Transport = "tun"
-		info.NodeLabel = "TUN 已启动 · 上游与流量需另验"
+		info.NodeLabel = "TUN 已启动"
 		info.Method = "tun"
 		info.ListenAddr = "127.0.0.1"
 		return info

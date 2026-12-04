@@ -56,7 +56,7 @@ func captureTUNUplink(ctx context.Context, ep netip.AddrPort) (*tunUplink, error
 		// MIB_IF_ROW2 flag bit 0 is HardwareInterface (MS SDK netioapi.h).
 		if r.InterfaceIndex != idx || r.InterfaceLuid == 0 || r.InterfaceGuid == (windows.GUID{}) ||
 			r.InterfaceAndOperStatusFlags&1 == 0 || r.OperStatus != windows.IfOperStatusUp || r.Type == windows.IF_TYPE_SOFTWARE_LOOPBACK || r.Type == windows.IF_TYPE_TUNNEL || r.TunnelType != 0 || strings.EqualFold(windows.UTF16ToString(r.Alias[:]), "SGFG-TUN") {
-			return r, errors.New("需要一个已启用的物理上行接口（不接受虚拟网卡或 SGFG-TUN）")
+			return r, errors.New("没有找到可用的物理网卡（虚拟网卡不算）")
 		}
 		return r, nil
 	}
@@ -70,7 +70,7 @@ func captureTUNUplink(ctx context.Context, ep netip.AddrPort) (*tunUplink, error
 			return err
 		}
 		if current.InterfaceLuid != initial.InterfaceLuid || current.InterfaceGuid != initial.InterfaceGuid || current.NetworkGuid != initial.NetworkGuid {
-			return errors.New("原物理上行接口已变更，请重新连接")
+			return errors.New("网卡已经变了，请重新连接")
 		}
 		return nil
 	})

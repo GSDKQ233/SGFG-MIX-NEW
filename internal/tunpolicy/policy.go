@@ -141,7 +141,7 @@ func jsonShape(d *json.Decoder, depth int) error {
 			}
 			s, ok := key.(string)
 			if !ok || seen[s] || s != strings.ToLower(s) {
-				return errors.New("配置包含重复或非标准大小写的字段")
+				return errors.New("有重复的字段，或字段名大小写不对")
 			}
 			seen[s] = true
 			if e = jsonShape(d, depth+1); e != nil {
@@ -155,7 +155,7 @@ func jsonShape(d *json.Decoder, depth int) error {
 			}
 		}
 	} else {
-		return errors.New("无效 JSON")
+		return errors.New("JSON 格式有误")
 	}
 	_, e = d.Token()
 	return e
@@ -163,14 +163,14 @@ func jsonShape(d *json.Decoder, depth int) error {
 func Parse(raw string) (Profile, error) {
 	var p Profile
 	if len(raw) == 0 || len(raw) > MaxPolicyBytes {
-		return p, errors.New("配置不可为空或超过 28 KiB")
+		return p, errors.New("规则不能为空，也不能超过 28 KiB")
 	}
 	d := json.NewDecoder(strings.NewReader(raw))
 	if e := jsonShape(d, 0); e != nil {
 		return p, e
 	}
 	if _, e := d.Token(); e != io.EOF {
-		return p, errors.New("配置末尾有其他内容")
+		return p, errors.New("JSON 结束后还有多余内容")
 	}
 	d = json.NewDecoder(strings.NewReader(raw))
 	d.DisallowUnknownFields()
@@ -181,10 +181,10 @@ func Parse(raw string) (Profile, error) {
 }
 func (p Profile) Validate() error {
 	if p.Version != 1 || (p.Default != "proxy" && p.Default != "block") {
-		return errors.New("需 version 1 且默认出口只能是 proxy 或 block")
+		return errors.New("version 要写 1，默认动作只能是 proxy 或 block")
 	}
 	if p.Rules == nil || len(p.Rules) > 100 || len(p.Sets) > 32 {
-		return errors.New("需 rules 数组；最多 100 条规则、32 个集合")
+		return errors.New("缺少 rules 列表，或超过了 100 条规则、32 个集合的上限")
 	}
 	raw, e := json.Marshal(p)
 	if e != nil || len(raw) > MaxPolicyBytes {
@@ -195,7 +195,7 @@ func (p Profile) Validate() error {
 	n := 0
 	for _, s := range p.Sets {
 		if !identifier.MatchString(s.ID) || sets[s.ID] || len(s.Values) == 0 || len(s.Values) > 64 {
-			return errors.New("集合名重复、无效或集合大小不合规")
+			return errors.New("集合名重复或无效，或集合大小超出范围")
 		}
 		sets[s.ID] = true
 		seen := map[string]bool{}
@@ -208,17 +208,17 @@ func (p Profile) Validate() error {
 	}
 	for _, r := range p.Rules {
 		if !identifier.MatchString(r.ID) || ids[r.ID] || (r.Action != "proxy" && r.Action != "direct" && r.Action != "block") {
-			return errors.New("无效或重复的规则 ID / 动作")
+			return errors.New("规则 ID 重复，或动作写错了")
 		}
 		ids[r.ID] = true
 		if r.Kind == "set" {
 			if !sets[r.Value] {
-				return fmt.Errorf("规则 %s 引用未知集合", r.ID)
+				return fmt.Errorf("规则 %s 用到了不存在的集合", r.ID)
 			}
 			_, vs := p.terms(r)
 			n += len(vs)
 		} else if !validateTerm(r.Kind, r.Value) {
-			return fmt.Errorf("规则 %s 的条件无效", r.ID)
+			return fmt.Errorf("规则 %s 的条件写错了", r.ID)
 		} else {
 			n++
 		}
@@ -266,7 +266,7 @@ func (p Profile) Decide(f Flow) (Decision, error) {
 		return Decision{"system-protocol", "block", "只支持 TCP / UDP"}, nil
 	}
 	if f.Port < 1 || f.Port > 65535 || host != "" && !validDomain(host) || f.IP != "" && (e != nil || ip.Zone() != "" || ip.Is4In6()) {
-		return Decision{}, errors.New("预览流量参数无效")
+		return Decision{}, errors.New("预演的参数有误")
 	}
 	if f.Port == 53 || f.Port == 853 {
 		id, action := "default", p.Default
@@ -302,18 +302,18 @@ func (p Profile) Decide(f Flow) (Decision, error) {
 			return Decision{id, "block", "DNS 传输被规则或默认动作拒绝"}, nil
 		}
 		if f.Port == 53 {
-			return Decision{id, "proxy", "系统 DNS 接管；查询名另按域名规则，绝不使用直连解析"}, nil
+			return Decision{id, "proxy", "DNS 查询经代理发出，查询的域名另按域名规则判断"}, nil
 		}
-		return Decision{id, "proxy", "加密 DNS 目的端口只准经代理"}, nil
+		return Decision{id, "proxy", "加密 DNS 只能走代理"}, nil
 	}
 	if f.Port == 5353 || f.Port == 5355 || f.Port == 137 {
-		return Decision{"system-discovery", "block", "禁止多播/局域网名称发现外发"}, nil
+		return Decision{"system-discovery", "block", "局域网发现类流量不外发"}, nil
 	}
 	for _, r := range p.Rules {
 		k, vs := p.terms(r)
 		missing := (k == "domain" || k == "suffix") && host == "" || k == "process" && f.Process == "" || k == "cidr" && !ip.IsValid()
 		if missing && r.Action != "direct" {
-			return Decision{r.ID, "block", "缺少判断本条保护规则所需的信息，不尝试后续直连"}, nil
+			return Decision{r.ID, "block", "信息不够判断这条规则，按拒绝处理"}, nil
 		}
 		for _, v := range vs {
 			match := false
@@ -334,11 +334,11 @@ func (p Profile) Decide(f Flow) (Decision, error) {
 				match = strings.EqualFold(f.Process, v)
 			}
 			if match {
-				return Decision{r.ID, r.Action, "按顺序首条命中"}, nil
+				return Decision{r.ID, r.Action, "命中这条规则"}, nil
 			}
 		}
 	}
-	return Decision{"default", p.Default, "未命中，使用显式默认动作"}, nil
+	return Decision{"default", p.Default, "没有命中规则，使用默认动作"}, nil
 }
 func ValidateBridge(port int, secret, endpoint string) error {
 	if port < 1 || port > 65535 || len(secret) != 64 {
@@ -351,7 +351,7 @@ func ValidateBridge(port int, secret, endpoint string) error {
 	}
 	ep, e := netip.ParseAddrPort(endpoint)
 	if e != nil || ep.Port() == 0 || ep.Addr().Zone() != "" || !ep.Addr().IsGlobalUnicast() || ep.Addr().Is4In6() {
-		return errors.New("上游必须是明确的 IPv4/IPv6 单播地址与端口")
+		return errors.New("节点地址要写成 IP:端口")
 	}
 	return nil
 }

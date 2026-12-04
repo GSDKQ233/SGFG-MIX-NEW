@@ -112,7 +112,7 @@ namespace SgfgDesktop
                         p.Kill();
                     }
                     catch { }
-                    throw new System.TimeoutException("控制命令超时，请查看当前状态。");
+                    throw new System.TimeoutException("服务没有及时响应，请稍后在「查看状态」里确认结果。");
                 }
                 var result = ok.Result.Trim();
                 var error = err.Result.Trim();
@@ -401,12 +401,12 @@ namespace SgfgDesktop
             Item(menu.Items, "打开主界面", ShowMain, Glyph.Window);
             Item(menu.Items, "桌面管理", ShowManager, Glyph.Manage);
             menu.Items.Add(new ToolStripSeparator());
-            local = Item(menu.Items, "连接回环代理", delegate
+            local = Item(menu.Items, "连接本机代理", delegate
             {
                 Run(delegate
                 {
                     Desktop.Python("start", "--node", selected);
-                }, "回环代理已连接");
+                }, "本机代理已连接");
             }, Glyph.Plug);
             tun = Item(menu.Items, "启动受保护 TUN…", delegate
             {
@@ -433,12 +433,12 @@ namespace SgfgDesktop
             ((ToolStripDropDownMenu)picker.DropDown).ShowImageMargin = false;
             ((ToolStripDropDownMenu)picker.DropDown).ShowCheckMargin = true;
             SetNodes(Desktop.Value("KnownNodes","A,B,C").Split(','));
-            recover = Item(menu.Items, "恢复网络（解除 SGFG 阻断）…", delegate
+            recover = Item(menu.Items, "恢复网络…", delegate
             {
                 Run(delegate
                 {
                     Check(Desktop.Elevate("recover", null));
-                }, "SGFG 阻断已解除");
+                }, "网络已恢复");
             }, Glyph.Lifebuoy);
             menu.Items.Add(new ToolStripSeparator());
             settings = Item(menu.Items, "登录行为", null, Glyph.Gear);
@@ -452,7 +452,7 @@ namespace SgfgDesktop
                 Desktop.AtLogon(!Desktop.AtLogon());
                 Refresh();
             }, Glyph.None);
-            autoConnect = Item(settings.DropDownItems, "登录时自动连接（回环）", delegate
+            autoConnect = Item(settings.DropDownItems, "登录时自动连接本机代理", delegate
             {
                 bool enable = Desktop.Value("AutoConnect", "1") != "1";
                 Desktop.Save("AutoConnect", enable ? "1" : "0");
@@ -607,7 +607,7 @@ namespace SgfgDesktop
                 case "ACTIVE":
                     return "TUN 保护中";
                 case "LOCKED":
-                    return "故障阻断中";
+                    return "网络已隔离";
                 case "ARMING":
                     return "正在启用保护";
                 case "STOPPING":
@@ -621,7 +621,7 @@ namespace SgfgDesktop
         static void Check(int rc)
         {
             if (rc != 0)
-                throw new InvalidOperationException("操作未完成。请查看状态。");
+                throw new InvalidOperationException("操作没有完成，请在「查看状态」里确认后再试。");
         }
         // Second tooltip line while connected: how long, and where traffic went.
         static string Detail(Dictionary<string, object> state)
@@ -792,7 +792,7 @@ namespace SgfgDesktop
             bool blocked = guard == "LOCKED";
             bool available = guard == "IDLE";
             string phase = Desktop.S(state, "phase");
-            var text = blocked ? "故障阻断中 · 请明确恢复网络" : busy ? "正在处理…" : active ? (phase == "running" ? (Desktop.S(state, "mode") == "tun" ? "受保护 TUN" : "回环代理") + " · 节点 " + Desktop.S(state, "node") : "正在连接…") :
+            var text = blocked ? "网络已隔离 · 右键选择「恢复网络」" : busy ? "正在处理…" : active ? (phase == "running" ? (Desktop.S(state, "mode") == "tun" ? "受保护 TUN" : "本机代理") + " · 节点 " + Desktop.S(state, "node") : "正在连接…") :
                         (available ? "未连接 · 守护服务就绪" : GuardText(guard));
             if (!blocked && phase == "switching")
                 text = "正在切换至节点 " + Desktop.S(state, "switch_target");
@@ -853,7 +853,7 @@ namespace SgfgDesktop
                     Run(delegate
                     {
                         Desktop.Python("start", "--node", n);
-                    }, "已自动连接 "+n+" 的回环代理");
+                    }, "已自动连接 "+n+" 的本机代理");
                 }
             }
             if (!busy)
@@ -901,7 +901,7 @@ namespace SgfgDesktop
                         Refresh();
                         var msg = error ?? success;
                         if (!String.IsNullOrEmpty(msg))
-                            icon.ShowBalloonTip(3500, error == null ? "SGFG" : "SGFG · 操作未完成", msg.Length > 230 ? msg.Substring(0, 230) : msg, error == null ? ToolTipIcon.Info : ToolTipIcon.Warning);
+                            icon.ShowBalloonTip(3500, error == null ? "SGFG" : "SGFG · 操作没有完成", msg.Length > 230 ? msg.Substring(0, 230) : msg, error == null ? ToolTipIcon.Info : ToolTipIcon.Warning);
                     });
                 }
                 catch (InvalidOperationException) { }

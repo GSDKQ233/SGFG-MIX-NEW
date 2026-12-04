@@ -123,10 +123,19 @@ const subline = computed(() => {
   return `${transportTitle.value} · 已就绪，可以连接`
 })
 const latencyClass = computed(() => !reachable.value ? 'bad' : latency.value < 0 ? '' : latency.value < 150 ? 'good' : latency.value < 300 ? 'fair' : 'slow')
-const statusText = computed(() => connecting.value ? (connected.value ? '正在断开' : '正在连接') : connected.value ? (tunActive.value ? 'TUN 已启动 · 流量待验' : '已连接') : scanning.value ? '正在选择节点' : '未连接')
+const statusText = computed(() => connecting.value ? (connected.value ? '正在断开' : '正在连接') : connected.value ? (tunActive.value ? 'TUN 已启动' : '已连接') : scanning.value ? '正在选择节点' : '未连接')
 
 const copied = ref(false)
 let copiedTimer: number | undefined
+function selectEndpoint() {
+  const el = document.querySelector('.copy-address span')
+  const sel = window.getSelection()
+  if (!el || !sel) return
+  const range = document.createRange()
+  range.selectNodeContents(el)
+  sel.removeAllRanges()
+  sel.addRange(range)
+}
 async function copyEndpoint() {
   try {
     await navigator.clipboard.writeText(endpoint.value)
@@ -135,7 +144,8 @@ async function copyEndpoint() {
     copiedTimer = window.setTimeout(() => (copied.value = false), 1400)
     showToast('ok', '代理地址已复制')
   } catch {
-    showToast('error', '复制失败，请手动复制地址')
+    selectEndpoint()
+    showToast('error', '没能写入剪贴板，地址已选中，按 Ctrl+C 复制')
   }
 }
 
@@ -209,12 +219,12 @@ async function pickTransport(t: TransportItem) {
     reachable.value = res.reachable
     latencyTick.value++
     if (!res.reachable) {
-      showToast('error', '该节点似乎不可用', 1500)
-      showModal('错误', [
-        '该节点似乎不可用，你可以尝试以下操作',
-        `1. 确认系统 DNS 可以正确解析节点域名: nslookup ${res.host}`,
-        '2. 重新点击传输选项，会重新分配节点',
-        '3. 如果你当前网络无法使用 ICMP 协议，可以无视此错误',
+      showToast('error', '节点 ping 不通', 1500)
+      showModal('节点 ping 不通', [
+        '可以按下面的顺序排查：',
+        `1. 确认节点域名能解析：nslookup ${res.host}`,
+        '2. 重新点一下传输方式，换一个节点',
+        '3. 如果你的网络禁用了 ping，这条提示可以忽略',
       ])
     }
   } catch (e: any) {
@@ -238,7 +248,7 @@ async function toggleConnect() {
   if (connecting.value) return
   if (!connected.value) {
     if (!activeTransport.value) {
-      showToast('error', '你好像没有选择传输方式哦')
+      showToast('error', '先选一种传输方式')
       return
     }
     connecting.value = true
@@ -337,7 +347,7 @@ onMounted(async () => {
     const error = await api.settingsError()
     if (error) {
       pushLog('error', error)
-      showModal('本地设置读取失败', [error, '当前使用默认设置，原文件未覆盖。修复后请重新启动应用。'], true)
+      showModal('本地设置读取失败', [error, '这次先用默认设置运行，原文件没有改动。修好文件后重新打开应用即可。'], true)
     }
   } catch {}
   try {
@@ -385,7 +395,7 @@ onUnmounted(() => {
         <div class="header-trail" aria-hidden="true"><TurtleRunner /></div>
         <button class="manage-chip" aria-label="打开桌面管理" @click="emit('manage')">
           <span class="status-dot" :class="{ on: desktopState.active }"></span>
-          桌面管理<span v-if="desktopState.active" class="chip-node">{{ desktopState.mode === 'tun' ? 'TUN' : '回环' }} · {{ desktopState.node }}</span>
+          桌面管理<span v-if="desktopState.active" class="chip-node">{{ desktopState.mode === 'tun' ? 'TUN' : '本机' }} · {{ desktopState.node }}</span>
           <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 4 4 4-4 4"/></svg>
         </button>
         <button class="btn plain icon settings-btn" title="偏好设置（Ctrl+,）" aria-label="偏好设置" @click="openOptions">
@@ -429,7 +439,7 @@ onUnmounted(() => {
               </button>
             </div>
             <CandyButton ref="connectBtn" class="connect-btn" size="lg" :variant="connected ? 'danger' : 'primary'" :loading="connecting"
-              :disabled="(!activeTransport && !connected) || scanning" :title="activeTransport || connected ? 'Ctrl+Enter' : '请先选择传输方式'"
+              :disabled="(!activeTransport && !connected) || scanning" :title="activeTransport || connected ? 'Ctrl+Enter' : '先选一种传输方式'"
               :aria-label="connecting ? statusText : connected ? '断开连接' : '建立连接'" @click="toggleConnect">
               <svg v-if="!connecting" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3v9M6.3 5.8a8 8 0 1 0 11.4 0"/></svg>
               {{ connecting ? (connected ? '正在断开…' : '正在连接…') : connected ? '断开连接' : '建立连接' }}

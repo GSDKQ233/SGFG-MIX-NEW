@@ -295,11 +295,10 @@ onMounted(async () => {
         <div class="action-row"><button class="btn sm" :disabled="!ready || saving || connected" @click="save"><span v-if="saving" class="spin" aria-hidden="true"></span>{{ saving ? '保存中…' : '保存' }}</button><button v-if="unsaved && !saving" class="btn quiet sm" @click="discardDraft">撤销</button></div>
         <details class="hint process-details">
           <summary>进程代理说明</summary>
-          <p>列表中的应用走代理，其他应用直连；进程名不区分大小写。断开后自动卸载驱动。</p>
-          <p>仅连接进程代理时为驱动助手请求管理员授权；主界面无需提权。同名进程均适用，其他名称的子进程需单独添加。</p>
-          <p>DNS（UDP/TCP 53）通过节点使用 1.1.1.1（TCP）；系统 DNS 服务与加密 DNS 不改写。</p>
-          <p>omhy-direct 与 omhy-turtleor 均使用 COPA 和 Blink，支持 TCP 与 UDP 转发。</p>
-          <p>随附驱动为评估版，存在连接数量限制。断开或退出后不再限制应用直连。</p>
+          <p>只有列表里的应用走代理，其他应用照常直连。进程名不分大小写，同名进程都算；应用启动的其他名称的子进程要单独加进来。</p>
+          <p>连接时会弹出一次管理员授权，用来加载驱动，断开后驱动自动卸载。</p>
+          <p>这些应用的 DNS 查询也会经节点发出，系统自己的 DNS 设置不受影响。</p>
+          <p>随附的驱动是评估版，同时连接数有上限，连接太多时部分请求可能失败。</p>
         </details>
       </section>
 

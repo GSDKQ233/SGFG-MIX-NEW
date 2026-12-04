@@ -643,7 +643,11 @@ namespace SgfgDesktop
                 {
                     long n;
                     if (!Int64.TryParse(Convert.ToString(kv.Value), out n)) continue;
-                    if (kv.Key.StartsWith("omhy_")) proxy += n; else direct += n;
+                    // node-physical carries the tunnel itself. Only count application outbounds.
+                    if (kv.Key.StartsWith("omhy_", StringComparison.Ordinal))
+                        proxy += n;
+                    else if (kv.Key.StartsWith("direct_", StringComparison.Ordinal))
+                        direct += n;
                 }
                 if (proxy + direct > 0)
                     parts.Add("代理 " + Count(proxy) + " · 直连 " + Count(direct));

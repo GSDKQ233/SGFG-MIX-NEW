@@ -1,0 +1,740 @@
+"""Run sing-box routing and an independent OMHY v1.4.0 client on Windows."""
+
+import argparse
+import collections
+import ctypes
+from ctypes import wintypes as wt
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import subprocess as sp
+import sys
+import threading
+import time
+import uuid
+import _winapi as win
+import winreg
+import guard_client as guard
+import management as mg
+
+
+ROOT = Path(__file__).resolve().parent
+PRIVATE = guard.APPDATA_LOCAL / "SGFG" / "sing-box-omhy-1.4"
+SING = guard.PROGRAMS / "SGFG" / "sing-box-1.14.7" / "sing-box.exe"
+OMHY = (ROOT if ROOT == guard.INSTALLED else PRIVATE) / "oh-my-hysteria-windows-amd64.exe"
+OMHY_SHA = "b937e28bcdae7294e5bcb75fdc4fd165bb8c570dc806c4dee02bbdd97849f886"
+STATE = PRIVATE / "status.json"
+FRONT, BACK, WIRE = 17888, 17889, 17890
+EVENT = "Local\\SGFG-SingBox-" + hashlib.sha256(str(PRIVATE).casefold().encode()).hexdigest()[:24]
+K = ctypes.WinDLL("kernel32", use_last_error=True)
+K.CreateEventW.argtypes = [wt.LPVOID, wt.BOOL, wt.BOOL, wt.LPCWSTR]
+K.CreateEventW.restype = wt.HANDLE
+K.OpenEventW.argtypes = [wt.DWORD, wt.BOOL, wt.LPCWSTR]
+K.OpenEventW.restype = wt.HANDLE
+K.GetNamedPipeClientProcessId.argtypes = [wt.HANDLE, ctypes.POINTER(wt.ULONG)]
+K.SetEvent.argtypes = [wt.HANDLE]
+K.CloseHandle.argtypes = [wt.HANDLE]
+K.LocalFree.argtypes = [wt.HANDLE]
+K.LocalFree.restype = wt.HANDLE
+
+
+class Blob(ctypes.Structure):
+    _fields_ = [("size", wt.DWORD), ("data", ctypes.POINTER(ctypes.c_ubyte))]
+
+
+def dpapi(data, encrypt=False):
+    backing = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+    source, target = Blob(len(data), backing), Blob()
+    api = ctypes.WinDLL("crypt32", use_last_error=True)
+    operation = api.CryptProtectData if encrypt else api.CryptUnprotectData
+    if not operation(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(target)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ctypes.string_at(target.data, target.size)
+    finally:
+        K.LocalFree(target.data)
+
+
+def policy_dir(tun):
+    if tun or ROOT != guard.INSTALLED or ctypes.windll.shell32.IsUserAnAdmin():
+        return ROOT
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\SGFGDesktop") as key:
+            candidate = Path(winreg.QueryValueEx(key,"ProfileDirectory")[0])
+            if candidate.is_absolute() and (candidate / "sing-box.json").is_file():
+                return candidate
+    except (OSError, TypeError, ValueError):
+        pass
+    return ROOT
+
+
+def windows_network():
+    script = r"""
+$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+$physical=@(Get-NetAdapter -Physical | Where-Object Status -eq Up)
+$routes=@(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0')
+$r=$routes | Where-Object { $_.InterfaceIndex -in $physical.ifIndex } |
+    Sort-Object @{Expression={$_.RouteMetric+$_.InterfaceMetric}} | Select-Object -First 1
+if(-not $r){throw 'No physical IPv4 default route'}
+$dns=@((Get-DnsClientServerAddress -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4).ServerAddresses |
+    Where-Object {$_ -notmatch '^(0\.|127\.|198\.(18|19)\.)'})
+if(-not $dns.Count){throw 'No physical IPv4 DNS resolver'}
+$vpn=@(Get-NetAdapter | Where-Object {$_.Status -eq 'Up' -and
+    ($_.Name -match 'Mihomo|Clash' -or $_.InterfaceDescription -match 'Mihomo|Clash|Meta Tunnel')})
+$scope=@('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','::/0','::/1','8000::/1')
+$capture=@(Get-NetRoute | Where-Object { $_.InterfaceIndex -in $vpn.ifIndex -and $_.DestinationPrefix -in $scope })
+@{name=$r.InterfaceAlias;index=[int]$r.InterfaceIndex;dns=$dns[0];clashTun=($capture.Count -gt 0)} | ConvertTo-Json -Compress
+"""
+    shell = guard.system32() / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    env = dict(os.environ)
+    if ctypes.windll.shell32.IsUserAnAdmin():
+        env["PSModulePath"] = str(shell.parent / "Modules") + os.pathsep + str(guard.PROGRAMS / "WindowsPowerShell" / "Modules")
+        env["PATH"] = os.pathsep.join(map(str,(guard.system32(),shell.parent)))
+    proc = sp.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
+                  env=env, capture_output=True, creationflags=sp.CREATE_NO_WINDOW, timeout=35)
+    if proc.returncode:
+        raise RuntimeError("Could not find the physical default interface and DNS resolver.")
+    return json.loads(proc.stdout.decode("utf-8-sig"))
+
+
+def read_node(label):
+    nodes, _ = mg.nodes(sys.modules[__name__])
+    selected = label or nodes["default"]
+    mg.node_id(selected)
+    return selected, nodes["nodes"][selected]
+
+
+def make_configs(node, network, tun, bridge_key, metadata=None):
+    directory = policy_dir(tun)
+    config = json.loads((directory / "sing-box.json").read_text(encoding="utf-8-sig"))
+    version = mg.profile(sys.modules[__name__], tun).apply(config)
+    config["log"].update(level="debug", disabled=False)
+    if metadata is not None:
+        metadata["policyVersion"] = version
+    bridge = next(x for x in config["outbounds"] if x["tag"] == "omhy")
+    bridge.update(username="sgfg", password=bridge_key)
+    for item in config["outbounds"]:
+        if item["type"] == "direct":
+            item["bind_interface"] = network["name"]
+    bootstrap = next(x for x in config["dns"]["servers"] if x["tag"] == "bootstrap")
+    bootstrap.update(server=network["dns"], bind_interface=network["name"])
+    config["inbounds"].append({"type": "direct", "tag": "node-wire", "network": "udp",
+                               "listen": "127.0.0.1", "listen_port": WIRE})
+    config["route"]["rules"].insert(0, {
+        "inbound": ["node-wire"], "action": "route", "outbound": "node-physical",
+        "override_address": node["server"], "override_port": node["port"], "udp_connect": True,
+    })
+    if tun:
+        overlay = json.loads((ROOT / "tun.json").read_text(encoding="utf-8-sig"))
+        config["inbounds"].append(overlay["inbound"])
+        config["route"]["rules"][1:1] = overlay["rules"]
+    transport = {
+        "server": f"127.0.0.1:{WIRE}", "auth": node["auth"], "lazy": False,
+        "tls": {"sni": node["sni"], "insecure": False},
+        "obfs": {"type": "mariner", "mariner": {"password": node["transportPassword"]}},
+        "congestion": {"type": "bbr"},
+        "socks5": {"listen": f"127.0.0.1:{BACK}", "username": "sgfg", "password": bridge_key},
+    }
+    return json.dumps(config).encode(), json.dumps(transport).encode()
+
+
+def check_config(config):
+    proc = sp.run([str(SING), "check", "-c", "stdin"], input=config, cwd=ROOT, capture_output=True,
+                  creationflags=sp.CREATE_NO_WINDOW, timeout=30)
+    if proc.returncode:
+        # Configuration failures refer to fields or rule sets. Suppress private endpoint values.
+        text = proc.stderr.decode("utf-8", "replace")
+        field = re.search(r"(?:unknown field|unknown outbound type|unsupported rule-set version)[^\r\n]{0,85}", text)
+        detail = field[0] if field else "see the editable sing-box configuration"
+        raise RuntimeError("sing-box check failed: " + detail)
+
+
+def send_config_pipe(pipe, proc, body):
+    wait = win.ConnectNamedPipe(pipe, overlapped=True)
+    try:
+        end = time.monotonic() + 12
+        while win.WaitForSingleObject(wait.event, 100) != 0:
+            if proc.poll() is not None or time.monotonic() >= end:
+                raise RuntimeError("OMHY did not open its configuration pipe.")
+        wait.GetOverlappedResult(True)
+        client = wt.ULONG()
+        if not K.GetNamedPipeClientProcessId(pipe, ctypes.byref(client)) or client.value != proc.pid:
+            raise RuntimeError("Unexpected configuration pipe client.")
+        write, _ = win.WriteFile(pipe, body, overlapped=True)
+        if win.WaitForSingleObject(write.event, 5000) != 0:
+            write.cancel()
+            raise RuntimeError("OMHY configuration pipe timed out.")
+        written, error = write.GetOverlappedResult(True)
+        if error or written != len(body):
+            raise RuntimeError("OMHY configuration was incomplete.")
+        # Wait for the small local read to complete before signalling EOF.
+        if not K.FlushFileBuffers(wt.HANDLE(pipe)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        win.CloseHandle(pipe)
+
+
+class JobLimits(ctypes.Structure):
+    _fields_ = [("process_time", ctypes.c_longlong), ("job_time", ctypes.c_longlong),
+                ("flags", wt.DWORD), ("min_ws", ctypes.c_size_t), ("max_ws", ctypes.c_size_t),
+                ("active", wt.DWORD), ("affinity", ctypes.c_size_t), ("priority", wt.DWORD),
+                ("scheduling", wt.DWORD)]
+
+
+class JobInfo(ctypes.Structure):
+    _fields_ = [("basic", JobLimits), ("io", ctypes.c_ulonglong * 6),
+                ("memory_limits_and_peaks", ctypes.c_size_t * 4)]
+
+
+def child_job():
+    K.CreateJobObjectW.argtypes = [wt.LPVOID, wt.LPCWSTR]
+    K.CreateJobObjectW.restype = wt.HANDLE
+    K.SetInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, wt.LPVOID, wt.DWORD]
+    K.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+    info = JobInfo()
+    info.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    handle = K.CreateJobObjectW(None, None)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not K.SetInformationJobObject(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+        err = ctypes.get_last_error()
+        K.CloseHandle(handle)
+        raise ctypes.WinError(err)
+    return handle
+
+
+def stop_child(child):
+    if child.poll() is None:
+        try:
+            child.send_signal(signal.CTRL_BREAK_EVENT)
+            child.wait(timeout=5)
+        except (OSError, sp.TimeoutExpired):
+            if child.poll() is None:
+                child.terminate()
+    child.wait(timeout=5)
+
+
+def read_state(tun=False):
+    path = guard.SHARED / "tun-status.json" if tun and ROOT == guard.INSTALLED else STATE
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def write_state(path, state):
+    pending = path.with_name("status-" + str(os.getpid()) + ".tmp")
+    pending.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    os.replace(pending, path)
+
+
+def save_state(state):
+    if ctypes.windll.shell32.IsUserAnAdmin() and ROOT == guard.INSTALLED:
+        if state.get("mode") == "tun":
+            write_state(guard.SHARED / "tun-status.json", state)
+        # The compatibility file is in a user-writable tree. Never write there with an elevated token.
+        with guard.filtered_user_for_status() as medium:
+            if medium:
+                try:
+                    write_state(STATE, state)
+                except OSError:
+                    pass
+    else:
+        write_state(STATE, state)
+
+
+def active_event(write=True):
+    handle = K.OpenEventW(0x00100002 if write else 0x00100000, False, EVENT)
+    if not handle and ctypes.get_last_error() == 5:
+        raise RuntimeError("The active SGFG session requires the same Windows privilege level.")
+    return handle
+
+
+SWITCH_KEY = r"Software\SGFGDesktop"
+
+
+def requested_switch(session, previous):
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, SWITCH_KEY) as key:
+            raw, kind = winreg.QueryValueEx(key, "NodeSwitchRequest")
+    except FileNotFoundError:
+        return None
+    if kind != winreg.REG_SZ or not isinstance(raw, str) or len(raw) > 90:
+        return None
+    parts = raw.split(":")
+    if len(parts) != 3:
+        return None
+    owner, request, node = parts
+    if (owner != session or request == previous or not re.fullmatch(r"[a-f0-9]{32}", request)
+            or not re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{0,23}", node)):
+        return None
+    return request, node
+
+
+def switch_node(target):
+    mg.node_id(target)
+    handle = active_event(write=False)
+    if not handle:
+        raise RuntimeError("SGFG is stopped. Use SGFG.cmd start --node " + target + ".")
+    K.CloseHandle(handle)
+    create_mutex = guard.api(K, "CreateMutexW", wt.HANDLE, wt.LPVOID, wt.BOOL, wt.LPCWSTR)
+    release_mutex = guard.api(K, "ReleaseMutex", wt.BOOL, wt.HANDLE)
+    mutex = create_mutex(None, False, EVENT + "-NodeSwitch")
+    if not mutex:
+        raise ctypes.WinError(ctypes.get_last_error())
+    held = False
+    try:
+        held = win.WaitForSingleObject(mutex, 0) in (0, 0x80)
+        if not held:
+            raise RuntimeError("A node selection is already in progress.")
+        g = guard.status()
+        if g not in ("IDLE", "ACTIVE", "OFFLINE"):
+            raise RuntimeError("Guard is " + g + ". Wait for a ready session.")
+        tun = g == "ACTIVE"
+        state = read_state(tun)
+        session = state.get("session", "")
+        if state.get("mode") == "tun" and g != "ACTIVE":
+            raise RuntimeError("TUN must have an active guard before switching nodes.")
+        if state.get("phase") != "running" or not re.fullmatch(r"[a-f0-9]{32}", session):
+            raise RuntimeError("The current SGFG session is not ready for node selection.")
+        if state.get("node") == target:
+            print("Already connected to node " + target + ".")
+            return 0
+        request = uuid.uuid4().hex
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, SWITCH_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, "NodeSwitchRequest", 0, winreg.REG_SZ, session + ":" + request + ":" + target)
+        end = time.monotonic() + 95
+        while time.monotonic() < end:
+            snapshot = read_state(tun)
+            if snapshot.get("session") != session:
+                raise RuntimeError("The SGFG session changed during node selection.")
+            reply = snapshot.get("switch_result", {})
+            if reply.get("id") == request:
+                if not reply.get("ok"):
+                    raise RuntimeError(reply.get("error", "Node switch failed."))
+                print("Connected to node " + target + ".")
+                return 0
+            if snapshot.get("phase") in ("error", "stopped"):
+                raise RuntimeError(snapshot.get("error") or "The session ended during node selection.")
+            time.sleep(0.15)
+        raise RuntimeError("Node selection timed out. Check SGFG.cmd status before retrying.")
+    finally:
+        if held:
+            release_mutex(mutex)
+        K.CloseHandle(mutex)
+
+
+def port_free(port, kind):
+    with socket.socket(socket.AF_INET, kind) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        s.bind(("127.0.0.1", port))
+
+
+def log_reader(stream, which, counts, ready, errors, trace=None):
+    for line in iter(stream.readline, b""):
+        line = re.sub(r"\x1b\[[0-9;]*m", "", line.decode("utf-8", "replace")).strip()
+        if trace is not None and which == "sing":
+            trace.accept(line)
+        line = line.lower()
+        if which == "omhy":
+            if '"msg":"connected to server"' in line or '"msg":"connected"' in line:
+                ready.set()
+            if '"level":"fatal"' in line or '"level":"error"' in line:
+                for token in ("timeout", "certificate", "authentication", "unauthorized", "connection refused",
+                              "network is unreachable", "failed to read client config", "failed to parse", "bind"):
+                    if token in line:
+                        errors.append("OMHY: " + token)
+                        break
+                else:
+                    errors.append("OMHY: connection or configuration failed")
+        else:
+            for tag in ("omhy", "direct", "node-physical"):
+                if "[" + tag + "]" in line and "outbound" in line:
+                    proto = "udp" if "packet connection" in line else "tcp" if "outbound connection" in line else ""
+                    if proto:
+                        counts[tag + "_" + proto] += 1
+            if "fatal" in line:
+                errors.append("sing-box: startup failed")
+    stream.close()
+
+
+def supervise(label, tun):
+    event = K.CreateEventW(None, True, False, EVENT)
+    if not event:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if ctypes.get_last_error() == 183:
+        K.CloseHandle(event)
+        return
+    children, errors = [], collections.deque(maxlen=5)
+    job, channel = None, None
+    armed_index = None
+    normal_stop = False
+    counts, ready = collections.Counter(), threading.Event()
+    state = {"phase": "starting", "mode": "tun" if tun else "proxy", "supervisor": os.getpid(),
+             "session": uuid.uuid4().hex}
+    pending_id, handled_id = None, None
+    profile = mg.profile(sys.modules[__name__], tun)
+    trace = mg.Connections()
+    next_update, update_thread = time.monotonic() + 30, None
+
+    def update_geo():
+        try:
+            profile.update_geo(proxy="http://127.0.0.1:%d" % FRONT if tun else None)
+        except (OSError, RuntimeError, ValueError):
+            pass  # The updater keeps its actionable error and retry time in geo.json.
+
+    def launch(args, kind, stdin=sp.DEVNULL):
+        proc = sp.Popen(args, stdin=stdin, stdout=sp.DEVNULL, stderr=sp.PIPE, cwd=ROOT,
+                        creationflags=sp.CREATE_NEW_PROCESS_GROUP)
+        children.append(proc)
+        if not K.AssignProcessToJobObject(job, int(proc._handle)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        threading.Thread(target=log_reader, args=(proc.stderr, kind, counts, ready, errors, trace), daemon=True).start()
+        return proc
+
+    try:
+        if tun and ROOT != guard.INSTALLED:
+            raise RuntimeError("Install SGFG Desktop, then start its protected TUN entry.")
+        save_state(state)
+        job = child_job()
+        selected, node = read_node(label)
+        while True:
+            ready = threading.Event()
+            errors = collections.deque(maxlen=5)
+            state.update(node=selected, authenticated=False, phase="switching" if pending_id else "starting")
+            network = windows_network()
+            if channel is not None and network.get("index") != armed_index:
+                raise RuntimeError("The physical uplink changed during node selection.")
+            if tun and network["clashTun"]:
+                raise RuntimeError("Mihomo owns a default route. Use the local proxy mode while it is active.")
+            if tun and not ctypes.windll.shell32.IsUserAnAdmin():
+                raise RuntimeError("Windows administrator rights are required for TUN.")
+            bind_deadline = time.monotonic() + (6 if "generation" in state else 0)
+            while True:
+                try:
+                    for port, kind in [(FRONT, socket.SOCK_STREAM), (BACK, socket.SOCK_STREAM), (WIRE, socket.SOCK_DGRAM)]:
+                        port_free(port, kind)
+                    break
+                except OSError:
+                    if time.monotonic() >= bind_deadline:
+                        raise
+                    time.sleep(0.1)
+            if hashlib.sha256(OMHY.read_bytes()).hexdigest() != OMHY_SHA:
+                raise RuntimeError("OMHY v1.4.0 release hash mismatch.")
+            config, transport = make_configs(node, network, tun, uuid.uuid4().hex, state)
+            check_config(config)
+            trace.configure(json.loads(config), tun)
+            state["generation"] = uuid.uuid4().hex
+            state.pop("policyError", None)
+            if tun and channel is None:
+                channel = guard.Channel()
+                if channel.request("ARM " + str(network["index"])) != "ARMING":
+                    raise RuntimeError("Could not establish persistent SGFG quarantine.")
+                armed_index = network["index"]
+                state["guard"] = "ARMING"
+                save_state(state)
+            sing = launch([str(SING), "run", "-c", "stdin"], "sing", sp.PIPE)
+            sing.stdin.write(config)
+            sing.stdin.close()
+            until = time.monotonic() + 12
+            while True:
+                if sing.poll() is not None:
+                    raise RuntimeError("sing-box exited during startup.")
+                try:
+                    with socket.create_connection(("127.0.0.1", FRONT), timeout=0.2):
+                        break
+                except OSError:
+                    if time.monotonic() >= until:
+                        raise RuntimeError("sing-box listener did not start.")
+                    time.sleep(0.1)
+            if channel:
+                if channel.request("READY " + str(sing.pid)) != "ACTIVE":
+                    raise RuntimeError("Guard did not verify the TUN and backend.")
+                state["guard"] = "ACTIVE"
+            name = r"\\.\pipe\SGFG-" + uuid.uuid4().hex + ".json"
+            pipe = win.CreateNamedPipe(name, 2 | win.FILE_FLAG_FIRST_PIPE_INSTANCE | win.FILE_FLAG_OVERLAPPED,
+                                       8, 1, 8192, 8192, 5000, 0)
+            try:
+                core = launch([str(OMHY), "client", "-c", name, "-f", "json", "-l", "info"], "omhy")
+            except BaseException:
+                win.CloseHandle(pipe)
+                raise
+            send_config_pipe(pipe, core, transport)
+            del transport, config, node
+            state.update(sing=sing.pid, omhy=core.pid, interface=network["name"], port=FRONT)
+            save_state(state)
+            until = time.monotonic() + 24
+            next_node = None
+            next_guard_ping = 0.0
+            next_check, last_trace, next_trace = 0, -1, 0
+            while win.WaitForSingleObject(event, 250) != 0:
+                if any(p.poll() is not None for p in children):
+                    time.sleep(0.1)
+                    raise RuntimeError(errors[-1] if errors else "A child process exited.")
+                if channel and time.monotonic() >= next_guard_ping:
+                    if channel.request("PING") != "ACTIVE":
+                        raise RuntimeError("SGFG TUN guard is no longer active.")
+                    next_guard_ping = time.monotonic() + 1.0
+                if state["phase"] != "running":
+                    if ready.is_set():
+                        try:
+                            with socket.create_connection(("127.0.0.1", BACK), timeout=0.5):
+                                state["phase"] = "running"
+                                if pending_id:
+                                    state["switch_result"] = {"id": pending_id, "node": selected, "ok": True}
+                                    state.pop("switch_target", None)
+                                    pending_id = None
+                        except (ConnectionRefusedError, TimeoutError):
+                            pass
+                    if state["phase"] != "running" and time.monotonic() >= until:
+                        raise RuntimeError("OMHY v1.4.0 handshake or SOCKS startup timed out.")
+                latest = dict(counts)
+                if state.get("flows") != latest or state["phase"] == "running" and not state.get("authenticated"):
+                    state.update(flows=latest, authenticated=state["phase"] == "running")
+                    save_state(state)
+                if state["phase"] == "running":
+                    now = time.monotonic()
+                    if now >= next_trace:
+                        next_trace = now + 1
+                        seq, rows = trace.snapshot()
+                        if seq != last_trace:
+                            data = mg.encode({"session": state["session"], "generation": state["generation"], "rows": rows})
+                            try:
+                                if tun:
+                                    with guard.filtered_user_for_status() as medium:
+                                        if medium:
+                                            mg.atomic(PRIVATE / "connections.json", data)
+                                else:
+                                    mg.atomic(PRIVATE / "connections.json", data)
+                                last_trace = seq
+                            except OSError:
+                                pass
+                    if now >= next_update and (update_thread is None or not update_thread.is_alive()):
+                        next_update = now + 300
+                        update_thread = threading.Thread(target=update_geo, daemon=True)
+                        update_thread.start()
+                    order = requested_switch(state["session"], handled_id)
+                    if order:
+                        handled_id, target = order
+                        if target == selected:
+                            state["switch_result"] = {"id": handled_id, "node": selected, "ok": True}
+                            save_state(state)
+                            continue
+                        try:
+                            next_node = read_node(target)
+                        except (OSError, ValueError, KeyError):
+                            state["switch_result"] = {"id": handled_id, "ok": False, "error": "Target profile is unavailable."}
+                            save_state(state)
+                            continue
+                        pending_id = handled_id
+                        state.update(phase="switching", switch_target=target)
+                        save_state(state)
+                        break
+                    if now >= next_check:
+                        next_check = now + 5
+                        try:
+                            current = mg.digest(profile.policy())[:16] + "/" + profile.geo()["active"]
+                            if current != state["policyVersion"]:
+                                candidate = read_node(selected)
+                                check_config(make_configs(candidate[1], network, tun, uuid.uuid4().hex)[0])
+                                next_node = candidate
+                                state.update(phase="reloading")
+                                save_state(state)
+                                break
+                        except (KeyError, OSError, ValueError, RuntimeError, sp.SubprocessError) as e:
+                            if state.get("policyError") != str(e):
+                                state["policyError"] = str(e)[:350]
+                                save_state(state)
+            if channel:
+                if any(p.poll() is not None for p in children):
+                    raise RuntimeError("A child exited during the disconnect request.")
+                if channel.request("HOLD") != "STOPPING":
+                    raise RuntimeError("Could not seal TUN before normal stop.")
+            if next_node is None:
+                normal_stop = True
+                state["phase"] = "stopped"
+                break
+
+            # HOLD has removed live TUN exceptions. NEXT keeps the same persistent
+            # barrier while the old backend exits and the new one takes its place.
+            for child in reversed(children):
+                stop_child(child)
+            children.clear()
+            state.pop("sing", None)
+            state.pop("omhy", None)
+            if win.WaitForSingleObject(event, 0) == 0:
+                normal_stop = True
+                state["phase"] = "stopped"
+                break
+            if channel:
+                if channel.request("NEXT") != "ARMING":
+                    raise RuntimeError("The guard did not retain quarantine for the next node.")
+                state["guard"] = "ARMING"
+            selected, node = next_node
+            save_state(state)
+    except Exception as exc:
+        state.update(phase="error", error=str(exc))
+        if pending_id:
+            state["switch_result"] = {"id": pending_id, "ok": False, "error": str(exc)}
+    finally:
+        try:
+            if channel and not normal_stop:
+                channel.close()  # lease loss withdraws live exceptions; persistent blocks stay
+                channel = None
+            for child in reversed(children):
+                stop_child(child)
+            if channel and normal_stop and channel.request("RELEASE") != "IDLE":
+                raise RuntimeError("Explicit SGFG network recovery is required.")
+        except Exception as exc:
+            state.update(phase="error", error=str(exc))
+        finally:
+            if channel:
+                channel.close()
+            if job:
+                K.CloseHandle(job)
+            if tun:
+                state["guard"] = guard.status()
+            try:
+                save_state(state)
+            finally:
+                K.CloseHandle(event)
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "manage":
+        req = sys.stdin.buffer.read(1_000_001)
+        if len(req) > 1_000_000:
+            raise ValueError("管理请求过大。")
+        result = mg.execute(sys.modules[__name__], sys.argv[2], json.loads(req or b"{}"))
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    if sys.argv[1:] == ["sync-protected"]:
+        print(json.dumps(mg.sync_protected(sys.modules[__name__])))
+        return 0
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", nargs="?", default="start", choices=["start", "stop", "status", "check", "serve", "recover", "switch"])
+    parser.add_argument("--node", type=lambda v: mg.node_id(v.upper()))
+    parser.add_argument("--tun", action="store_true")
+    argv = sys.argv[1:]
+    if len(argv) == 2 and argv[0] == "switch" and not argv[1].startswith("--"):
+        argv = ["switch", "--node", argv[1]]
+    args = parser.parse_args(argv)
+    if args.action == "switch":
+        if not args.node or args.tun:
+            parser.error("Use SGFG.cmd switch NODE.")
+        return switch_node(args.node)
+    if args.action == "serve":
+        if args.tun and ROOT != guard.INSTALLED:
+            raise RuntimeError("Protected TUN requires the installed SGFG Desktop.")
+        supervise(args.node, args.tun)
+        return 0
+    if args.action == "recover":
+        exe = guard.INSTALLED / "SGFG-Desktop.exe"
+        if not exe.is_file():
+            raise RuntimeError("SGFG Guard is not installed.")
+        return sp.call([str(exe), "recover"])
+    if args.action == "check":
+        _, node = read_node(args.node)
+        network = windows_network()
+        for mode in (False, True):
+            check_config(make_configs(node, network, mode, "validation-only")[0])
+        print("sing-box 1.14.7: mixed and TUN configuration checks passed.")
+        return 0
+    if args.action == "start" and args.tun and not ctypes.windll.shell32.IsUserAnAdmin():
+        exe = guard.INSTALLED / "SGFG-Desktop.exe"
+        if not exe.is_file():
+            raise RuntimeError("Install SGFG Desktop before starting TUN.")
+        return sp.call([str(exe), "start-tun", args.node or read_node(None)[0]])
+    if args.action == "stop" and not ctypes.windll.shell32.IsUserAnAdmin() and guard.status() in ("ARMING","ACTIVE","STOPPING"):
+        return sp.call([str(guard.INSTALLED / "SGFG-Desktop.exe"), "stop-tun"])
+    event = active_event(write=args.action=="stop")
+    if args.action == "stop":
+        if event:
+            try:
+                if not K.SetEvent(event):
+                    raise ctypes.WinError(ctypes.get_last_error())
+            finally:
+                K.CloseHandle(event)
+            until = time.monotonic() + 45
+            while time.monotonic() < until:
+                handle = active_event()
+                if not handle:
+                    break
+                K.CloseHandle(handle)
+                time.sleep(0.15)
+            else:
+                raise RuntimeError("The active supervisor has not yet stopped.")
+        g = guard.status()
+        if g == "LOCKED":
+            print("Proxy stopped. TUN quarantine remains; use SGFG.cmd recover for explicit recovery.")
+            return 2
+        print("SGFG local session stopped.")
+        return 0
+    if args.action == "status":
+        if event:
+            K.CloseHandle(event)
+        snapshot = read_state()
+        if not event and snapshot.get("phase") in ("starting", "running"):
+            snapshot["phase"] = "stopped"
+        observed = guard.status()
+        if observed in ("ACTIVE","ARMING","STOPPING","LOCKED"):
+            try:
+                machine = json.loads((guard.SHARED / "tun-status.json").read_text(encoding="utf-8"))
+                if machine.get("mode") == "tun":
+                    snapshot = machine
+            except (OSError, ValueError):
+                pass
+        print(json.dumps({**snapshot, "active": bool(event), "guard": observed}, ensure_ascii=False))
+        return 0
+    if event:
+        K.CloseHandle(event)
+        existing = read_state(tun=guard.status() in ("ARMING", "ACTIVE", "STOPPING"))
+        print(json.dumps(existing, ensure_ascii=False))
+        if existing.get("mode") != ("tun" if args.tun else "proxy") or (args.node and args.node != existing.get("node")):
+            print("Use switch to change the node. Stop first to change the input mode.")
+            return 2
+        return 0 if existing.get("phase") == "running" else 2
+    if args.tun and ROOT != guard.INSTALLED:
+        raise RuntimeError("Install SGFG Desktop before starting protected TUN.")
+    observed = guard.status()
+    if observed in ("LOCKED","ARMING","ACTIVE","STOPPING","UNAVAILABLE") or (observed == "OFFLINE" and ROOT == guard.INSTALLED):
+        raise RuntimeError("SGFG Guard is " + observed + ". Inspect status or explicitly recover first.")
+    command = [sys.executable]
+    if ROOT == guard.INSTALLED:
+        command.extend(["-I","-B","-S"])
+    command.extend([str(Path(__file__).resolve()), "serve"])
+    if args.node:
+        command.extend(["--node", args.node])
+    if args.tun:
+        command.append("--tun")
+    startup = sp.STARTUPINFO()
+    startup.dwFlags |= sp.STARTF_USESHOWWINDOW
+    startup.wShowWindow = 0
+    proc = sp.Popen(command, close_fds=True, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+                    creationflags=sp.CREATE_NEW_CONSOLE, startupinfo=startup)
+    end = time.monotonic() + 100
+    while time.monotonic() < end:
+        state = read_state(tun=args.tun)
+        if state.get("supervisor") == proc.pid and state.get("phase") in ("running", "error"):
+            print(json.dumps(state, ensure_ascii=False))
+            return 0 if state["phase"] == "running" else 1
+        if proc.poll() is not None:
+            raise RuntimeError("The SGFG supervisor exited before publishing its state.")
+        time.sleep(0.2)
+    raise RuntimeError("Startup is incomplete. See SGFG.cmd status.")
+
+
+if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, ValueError, KeyError, sp.SubprocessError) as err:
+        print(err, file=sys.stderr)
+        sys.exit(1)

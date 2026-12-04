@@ -9,6 +9,7 @@ import CandyInput from '../components/CandyInput.vue'
 import ModalDialog from '../components/ModalDialog.vue'
 import TunPanel from '../components/TunPanel.vue'
 import TitleBar from '../components/TitleBar.vue'
+import { openManagement } from '../desktopBridge'
 
 const connected = ref(false)
 const section = ref('general')
@@ -255,6 +256,7 @@ onMounted(async () => {
     <div class="opt-body">
       <header class="options-header"><h1>偏好设置</h1></header>
       <nav class="settings-nav" aria-label="设置分区">
+        <button type="button" @click="openManagement().catch(e=>showToast('error',String(e)))">桌面管理</button>
         <button v-for="item in sections" :key="item.key" :class="{ active: section === item.key }" :aria-pressed="section === item.key" @click="section = item.key">{{ item.label }}<i v-if="(item.key === 'relay' && relayUnsaved) || (item.key !== 'relay' && unsaved)" class="draft-dot" aria-label="有未保存的修改"></i></button>
       </nav>
 

@@ -3,6 +3,7 @@ package main
 import (
 	"embed"
 	"log"
+	"os"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
@@ -20,13 +21,21 @@ func main() {
 
 	mgr := proxy.NewPersistentManager()
 	svc := NewProxyService(mgr)
+	desktop := &DesktopService{}
 
 	app := application.New(application.Options{
 		Name:        "sgfg-ng",
 		Description: "神龟翻滚 NextGen",
+		SingleInstance: &application.SingleInstanceOptions{
+			UniqueID: "115c0ac9-98a0-4909-8fbc-d8b4384410ce",
+			OnSecondInstanceLaunch: func(data application.SecondInstanceData) {
+				desktop.focus(wantsManagement(data.Args))
+			},
+		},
 		Services: []application.Service{
 			application.NewService(svc),
 			application.NewService(&TunService{mgr: mgr}),
+			application.NewService(desktop),
 		},
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),
@@ -41,7 +50,12 @@ func main() {
 	})
 	svc.attachApp(app)
 
-	app.Window.NewWithOptions(application.WebviewWindowOptions{
+	route := "/"
+	if wantsManagement(os.Args) {
+		route = "/#/manage"
+	}
+	mainWindow := app.Window.NewWithOptions(application.WebviewWindowOptions{
+		URL:              route,
 		Title:            "神龟翻滚 SGFG-VUE " + Version,
 		Width:            860,
 		Height:           580,
@@ -50,6 +64,8 @@ func main() {
 		Frameless:        true,
 		BackgroundColour: application.NewRGB(0xe8, 0xfa, 0xec),
 	})
+	desktop.attach(app, mainWindow)
+	ensureDesktopTray()
 
 	if err := app.Run(); err != nil {
 		log.Fatal(err)

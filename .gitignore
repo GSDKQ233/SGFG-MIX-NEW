@@ -13,3 +13,4 @@ build/android/gen/
 /third_party/oh-my-hysteria/
 /third_party/.omhy-*/
 __pycache__/
+/rsrc_windows_amd64.syso

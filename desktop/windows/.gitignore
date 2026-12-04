@@ -1,0 +1,13 @@
+# Local package inputs, generated binaries and per-account runtime data.
+/*.exe
+/desktop-release.json
+/runtime/
+/sing-box.json
+/tun.json
+/rulesets/
+/manager/
+*.dpapi
+/status.json
+/connections.json
+/tun-status.json
+*.log

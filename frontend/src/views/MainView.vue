@@ -9,6 +9,19 @@ import CandyButton from '../components/CandyButton.vue'
 import ModalDialog from '../components/ModalDialog.vue'
 import TitleBar from '../components/TitleBar.vue'
 import TurtleRunner from '../components/TurtleRunner.vue'
+import { desktop, type State as DesktopState } from '../desktopBridge'
+
+const emit = defineEmits<{(e:'manage'):void}>()
+const desktopState = ref<DesktopState>({active:false})
+let desktopTimer: number | undefined
+let desktopReading = false
+async function refreshDesktop() {
+  if (desktopReading || document.hidden || location.hash === '#/manage') return
+  desktopReading = true
+  try { desktopState.value = await desktop<DesktopState>('status') } catch {} finally { desktopReading = false }
+}
+onMounted(() => { void refreshDesktop(); desktopTimer=window.setInterval(refreshDesktop,4000) })
+onUnmounted(() => window.clearInterval(desktopTimer))
 
 interface TransportItem {
   key: string
@@ -274,6 +287,7 @@ onUnmounted(() => {
           <h1>神龟翻滚</h1>
         </div>
         <div class="header-trail" aria-hidden="true"><TurtleRunner /></div>
+        <button class="manage-link" aria-label="桌面管理" @click="emit('manage')">桌面管理<span v-if="desktopState.active"> · {{desktopState.node}}</span></button>
         <button class="settings-btn" title="偏好设置" aria-label="偏好设置" @click="openOptions">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3" fill="currentColor" stroke="none"/><circle cx="15" cy="17" r="3" fill="currentColor" stroke="none"/></svg>
         </button>
@@ -343,6 +357,7 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.manage-link {flex:none;cursor:pointer;border:1px solid #b8d9c3;background:#f4fbf5;color:#226442;font:inherit;font-weight:600;border-radius:11px;padding:7px 11px}
 .win { height: 100%; display: flex; flex-direction: column; }
 .dashboard { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 16px; padding: 20px 28px 12px; overflow-y: auto; width: 100%; max-width: 1120px; margin: 0 auto; }
 .dashboard-header { display: flex; align-items: center; gap: 24px; flex: none; }

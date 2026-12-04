@@ -4,6 +4,8 @@ A proxy client for Windows, written in Go. [oh-my-hysteria](https://github.com/z
 
 **Current version: v12.1**
 
+Windows Desktop 1.3 adds rules, nodes, route diagnostics and Geo updates to the Vue GUI. [Management source and local build instructions](desktop/windows/README.md).
+
 ### What's new in v12.1
 
 - Support direct Administrator logon and already-elevated desktops: an elevated GUI must match the current desktop Shell's user SID and Windows session ID, and the Shell must itself be elevated. Administrator Protection's isolated account and separate elevation above an ordinary desktop remain blocked.

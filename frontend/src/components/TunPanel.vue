@@ -27,7 +27,7 @@ function rollback(){void go(async()=>{policy.value=saved.value=await tunCall<str
 function decide(){void go(async()=>{const d=await tunCall<{id:string,action:string,reason:string}>('Preview',policy.value,{domain:domain.value,ip:ip.value,port:Number(port.value),network:net.value,process:proc.value});preview.value=d.id+' → '+d.action+'：'+d.reason})}
 function floor(){void go(async()=>{await tunCall('SetFloor',{requirePQC:pqc.value,pqcGroup:group.value,requireMLDSA:mldsa.value},unlock.value);unlock.value=false;message.value='安全锁已保存。导入规则不会改动它。'})}
 function start(){void go(async()=>{if(dirty.value)throw Error('请先保存规则');if(!consent.value)throw Error('请先勾选「我在测试机上操作」');await tunCall('Start',{transport:mode.value,tlsHost:tlsHost.value,endpoint:endpoint.value,auth:auth.value,transportPassword:tp.value,requirePQC:pqc.value,pqcGroup:group.value,requireMLDSA:mldsa.value,consent:consent.value});auth.value='';tp.value='';consent.value=false;await status();message.value='TUN 已启动，TCP 和 UDP 还没有实测。'})}
-function stop(){void go(async()=>{await tunCall('Stop');await status();message.value='TUN 已停止，网络已恢复。'})}
+function stop(){void go(async()=>{await tunCall('Stop');await status();message.value='TUN 已停止。'})}
 function recover(){void go(async()=>{if(!confirmRecovery.value)throw Error('请先勾选确认');await tunCall('Recover',true);confirmRecovery.value=false;await status();message.value='已解除 SGFG 的网络隔离。'})}
 </script>
 
@@ -36,7 +36,7 @@ function recover(){void go(async()=>{if(!confirmRecovery.value)throw Error('请�
   <span class="pill" :class="state.active?'ok':state.lab?'warn':''"><i class="status-dot" :class="{on:state.active}"></i>{{state.active?'TUN 已启动':state.lab?'测试功能 · 默认关闭':'只编辑规则 · 不接管网络'}}</span>
   <span v-if="dirty" class="pill warn">草稿未保存</span>
 </div>
-<p v-if="state.recoverySuggested" class="callout bad" role="alert">上次没有正常退出，网络仍在隔离中。确认网卡正常后，可以在「节点与运行」里解除。</p>
+<p v-if="state.recoverySuggested" class="callout bad" role="alert">上次 TUN 操作待恢复，系统隔离状态尚未核实。可在「节点与运行」中清理 SGFG 的隔离规则。</p>
 <SegTabs v-model="step" class="tun-tabs" :items="tabs" label="TUN 分区" />
 <Transition name="slide" mode="out-in">
 <div v-if="step==='policy'" key="policy" class="tun-body">
@@ -55,7 +55,7 @@ function recover(){void go(async()=>{if(!confirmRecovery.value)throw Error('请�
 </div>
 <details class="fold"><summary>TUN 连接的加密要求</summary><div class="fold-body"><label class="check-row"><input v-model="pqc" type="checkbox">要求 PQC 密钥交换</label><label class="field-label">指定密钥交换组（可选）<input class="field" v-model.trim="group"></label><label class="check-row"><input v-model="mldsa" type="checkbox">要求 ML-DSA 证书</label><label class="check-row"><input v-model="unlock" type="checkbox">我确认要修改安全锁</label><div class="actions"><button class="btn plain sm" :disabled="busy||state.active" @click="floor">保存安全锁</button></div></div></details>
 <div class="facts"><div><small>TUN</small><strong>{{state.active?'已启动':'未启动'}}</strong></div><div><small>上游</small><strong>{{state.upstream}}</strong></div><div><small>TCP</small><strong>{{state.tcp}}</strong></div><div><small>UDP</small><strong>{{state.udp}}</strong></div></div>
-<label class="check-row consent" :class="{off:!state.lab}"><input v-model="consent" type="checkbox" :disabled="!state.lab">我在测试机上操作</label><p class="note consent-note">运行中关闭窗口或程序异常退出，整台电脑会保持断网。请先点「停止并恢复网络」再关闭。</p>
+<label class="check-row consent" :class="{off:!state.lab}"><input v-model="consent" type="checkbox" :disabled="!state.lab">我在测试机上操作</label><p class="note consent-note">TUN 运行时退出 SGFG，系统可能保留隔离规则。退出前请先点「停止并恢复网络」。</p>
 <div class="actions"><button class="btn" :disabled="!state.lab||busy||state.active||!consent||dirty" @click="start"><span v-if="busy" class="spin" aria-hidden="true"></span>启动 TUN</button><button class="btn danger" :disabled="!state.active||busy" @click="stop">停止并恢复网络</button></div>
 <details class="fold"><summary>异常退出后恢复网络</summary><div class="fold-body"><label class="check-row"><input v-model="confirmRecovery" type="checkbox">我确认解除隔离，解除后直连流量不再受保护</label><div class="actions"><button class="btn danger sm" :disabled="!confirmRecovery||busy||state.active" @click="recover">解除 SGFG 隔离</button></div></div></details></div>
 </Transition>

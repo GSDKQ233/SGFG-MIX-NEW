@@ -66,6 +66,9 @@ func TestStaleTUNHoldDoesNotEnableLegacy(t *testing.T) {
 	if e := fresh.loadSettings(p); e != nil {
 		t.Fatal(e)
 	}
+	if status := fresh.TUNStatus(); !status.RecoverySuggested || status.Active {
+		t.Fatalf("stale marker should only suggest recovery: %+v", status)
+	}
 	if !fresh.tunQuarantine || fresh.PingSelected().Err == "" || fresh.SelectTransport("omhy-direct").Err == "" || fresh.Connect() == nil {
 		t.Fatal("unguarded fallback")
 	}

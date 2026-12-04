@@ -97,6 +97,12 @@
   --selection-ink: #065f46;
   color-scheme: light;
 
+  --hex-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='28' height='49' viewBox='0 0 28 49'%3E%3Cpath d='M13.99 9.25l13 7.5v15l-13 7.5L1 31.75v-15l12.99-7.5zM3 17.9v12.7l10.99 6.34 11-6.35V17.9l-11-6.34L3 17.9zM0 15l12.98-7.5V0h-2v6.35L0 12.69v2.3zm0 18.5L12.98 41v8h-2v-6.85L0 35.81v-2.3zM15 0v7.5L27.99 15H28v-2.31h-.01L17 6.35V0h-2zm0 49v-8l12.99-7.5H28v2.31h-.01L17 42.15V49h-2z'/%3E%3C/svg%3E");
+  --hex-ink: #2f7d5a0d;
+  --term-bg: #14201a;
+  --term-ink: #cfe3d6;
+  --term-dim: #6f8a7b;
+  --term-line: #ffffff0a;
   --font-mono: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'Microsoft YaHei UI', monospace;
 }
 
@@ -165,6 +171,11 @@
   --titlebar-border: #ffffff0d;
   --selection-bg: #2f6a4f;
   --selection-ink: #e3ece6;
+  --hex-ink: #8fe0b90a;
+  --term-bg: #090e0b;
+  --term-ink: #c9dccf;
+  --term-dim: #5e7468;
+  --term-line: #ffffff08;
 }
 
 /* Theme switches cross-fade instead of snapping. */
@@ -182,6 +193,13 @@
 html,
 body,
 #app { height: 100%; }
+body::before {
+  content: ''; position: fixed; inset: 0; pointer-events: none; z-index: 0;
+  background: var(--hex-ink);
+  -webkit-mask: var(--hex-mask) 0 0 / 28px 49px repeat; mask: var(--hex-mask) 0 0 / 28px 49px repeat;
+  opacity: 1;
+}
+#app { position: relative; z-index: 1; }
 
 body {
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
@@ -210,15 +228,16 @@ code, kbd, .mono { font-family: var(--font-mono); }
   background: var(--card);
   border: 1px solid var(--card-border);
   border-radius: var(--radius);
-  box-shadow: var(--shadow);
+  box-shadow: var(--shadow), inset 0 1px 0 #ffffff14;
   backdrop-filter: blur(14px);
   transition: box-shadow var(--dur) ease, transform var(--dur) var(--ease-out), border-color var(--dur) ease;
 }
 
 .card-title {
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
   color: var(--muted);
   display: flex;
   align-items: center;
@@ -227,11 +246,10 @@ code, kbd, .mono { font-family: var(--font-mono); }
 
 .card-title::before {
   content: '';
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
+  width: 9px;
+  height: 10px;
+  clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%);
   background: linear-gradient(135deg, var(--green-400), var(--brand));
-  box-shadow: 0 0 0 3px var(--brand-soft);
 }
 
 /* ---------- buttons ---------- */

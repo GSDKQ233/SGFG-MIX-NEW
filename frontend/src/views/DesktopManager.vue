@@ -200,13 +200,14 @@ function connection(action:string){void run('更新连接状态',async()=>{await
 .manage-layout nav button:hover svg{transform:scale(1.08)}
 .manage-layout nav .selected{color:var(--brand-ink);font-weight:600;background:var(--surface-solid);box-shadow:var(--shadow-sm),0 0 0 1px var(--line)}
 .manage-layout nav .selected::before{content:'';position:absolute;left:-10px;top:9px;bottom:9px;width:3px;border-radius:0 3px 3px 0;background:var(--brand)}
+.manage-layout nav .selected svg{filter:drop-shadow(0 0 6px var(--brand-glow))}
 .manage-layout nav .selected svg{color:var(--brand)}
 .dirty{width:6px;height:6px;margin-left:auto;border-radius:50%;background:var(--amber);box-shadow:0 0 0 2px var(--amber-soft)}
 .manage-layout main{flex:1;min-width:0;padding:16px 18px;overflow:auto;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);backdrop-filter:blur(14px)}
 .contents{border:0;min-width:0}
 .pane{display:flex;flex-direction:column;gap:12px}
 .heading{display:flex;align-items:center;justify-content:space-between;gap:10px}
-.desktop-management h2{font-size:16px;font-weight:650}
+.desktop-management h2{font-size:18px;font-weight:760;letter-spacing:-.03em}
 .desktop-management h3{font-size:12.5px;font-weight:600;color:var(--ink-2);margin-top:4px}
 .actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .actions.end{justify-content:flex-end;margin-top:4px}
@@ -218,8 +219,8 @@ function connection(action:string){void run('更新连接状态',async()=>{await
 .settings :deep(.toggle-row){padding:9px 2px}
 .settings .actions{padding-top:8px;border-top:1px solid var(--line)}
 .facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-.facts>div{padding:10px 12px;border-radius:var(--radius-md);background:var(--surface-2);min-width:0;display:grid;gap:4px}
-.facts small{font-size:10.5px;color:var(--muted)}
+.facts>div{padding:10px 12px 10px 14px;border-radius:var(--radius-md);background:var(--surface-2);min-width:0;display:grid;gap:4px;box-shadow:inset 2px 0 0 var(--brand-soft-2)}
+.facts small{font-size:10px;font-weight:700;letter-spacing:.12em;color:var(--faint)}
 .facts code,.facts strong{font-size:12.5px;font-weight:600;overflow-wrap:anywhere}
 .facts .bad{color:var(--danger)}
 .probe{grid-template-columns:repeat(4,minmax(0,1fr))}

@@ -338,16 +338,23 @@ namespace SgfgDesktop
     {
         readonly NotifyIcon icon = new NotifyIcon();
         readonly ContextMenuStrip menu = new ContextMenuStrip();
-        readonly ToolStripMenuItem headline, local, tun, stop, recover, autoLogin, autoConnect;
+        readonly SgfgRenderer renderer = new SgfgRenderer();
+        readonly ToolStripMenuItem headline, local, tun, stop, recover, autoLogin, autoConnect, settings;
         readonly Dictionary<string, ToolStripMenuItem> nodes = new Dictionary<string, ToolStripMenuItem>();
         readonly EventWaitHandle quit, probe, ack, show;
         readonly ToolStripMenuItem picker;
         DateTime nextGeo = DateTime.UtcNow.AddSeconds(12);
+        DateTime lastOpen = DateTime.MinValue;
         bool geoBusy;
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+        readonly System.Windows.Forms.Timer spinner = new System.Windows.Forms.Timer();
         readonly System.Windows.Forms.Control events = new System.Windows.Forms.Control();
         readonly Dictionary<string, Icon> icons = new Dictionary<string, Icon>();
-        bool busy, logonPending; int attempts; string selected = "B";
+        readonly List<Icon> busyFrames = new List<Icon>();
+        readonly Dictionary<string, Bitmap> dots = new Dictionary<string, Bitmap>();
+        readonly List<Bitmap> glyphs = new List<Bitmap>();
+        readonly Font menuFont, headFont;
+        bool busy, logonPending; int attempts, frame; string selected = "B", look = "";
         [StructLayout(LayoutKind.Sequential)]
         struct IconId
         {
@@ -359,7 +366,6 @@ namespace SgfgDesktop
             internal int a, b, c, d;
         }
         [DllImport("shell32.dll")] static extern int Shell_NotifyIconGetRect(ref IconId id, out Rect rect);
-        [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr icon);
         internal Tray(bool logon, bool open)
         {
             selected = Desktop.Value("NextNode", "B");
@@ -369,9 +375,23 @@ namespace SgfgDesktop
             ack = new EventWaitHandle(false, EventResetMode.ManualReset, Desktop.Name + ".ack");
             events.CreateControl();
             var force = events.Handle;
-            headline = Item(menu.Items, "正在读取状态", null);
-            headline.Enabled = false;
-            Item(menu.Items, "打开管理窗口", ShowManager);
+            menuFont = new Font("Microsoft YaHei UI", 9f);
+            headFont = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
+            menu.Renderer = renderer;
+            menu.Font = menuFont;
+            menu.ShowImageMargin = true;
+            menu.ShowCheckMargin = false;
+            menu.Padding = new Padding(2, 5, 2, 5);
+            menu.DropShadowEnabled = true;
+
+            headline = Item(menu.Items, "正在读取状态", null, Glyph.None);
+            headline.Font = headFont;
+            headline.Padding = new Padding(2, 7, 8, 7);
+            renderer.Headers.Add(headline);
+            headline.Click += delegate { ShowMain(); };
+            menu.Items.Add(new ToolStripSeparator());
+            Item(menu.Items, "打开主界面", ShowMain, Glyph.Window);
+            Item(menu.Items, "桌面管理", ShowManager, Glyph.Manage);
             menu.Items.Add(new ToolStripSeparator());
             local = Item(menu.Items, "连接回环代理", delegate
             {
@@ -379,14 +399,14 @@ namespace SgfgDesktop
                 {
                     Desktop.Python("start", "--node", selected);
                 }, "回环代理已连接");
-            });
+            }, Glyph.Plug);
             tun = Item(menu.Items, "启动受保护 TUN…", delegate
             {
                 Run(delegate
                 {
                     Check(Desktop.Elevate("start-tun", selected));
                 }, "TUN 已连接");
-            });
+            }, Glyph.Shield);
             stop = Item(menu.Items, "断开连接", delegate
             {
                 Run(delegate
@@ -397,30 +417,41 @@ namespace SgfgDesktop
                     else
                         Desktop.Python("stop");
                 }, "连接已停止");
-            });
+            }, Glyph.Stop);
+            picker = Item(menu.Items, "切换节点", null, Glyph.Nodes);
+            picker.DropDown.Renderer = renderer;
+            picker.DropDown.Font = menuFont;
+            picker.DropDown.Padding = new Padding(2, 5, 2, 5);
+            ((ToolStripDropDownMenu)picker.DropDown).ShowImageMargin = false;
+            ((ToolStripDropDownMenu)picker.DropDown).ShowCheckMargin = true;
+            SetNodes(Desktop.Value("KnownNodes","A,B,C").Split(','));
             recover = Item(menu.Items, "恢复网络（解除 SGFG 阻断）…", delegate
             {
                 Run(delegate
                 {
                     Check(Desktop.Elevate("recover", null));
                 }, "SGFG 阻断已解除");
-            });
-            picker = Item(menu.Items, "切换节点", null);
-            SetNodes(Desktop.Value("KnownNodes","A,B,C").Split(','));
+            }, Glyph.Lifebuoy);
             menu.Items.Add(new ToolStripSeparator());
-            autoLogin = Item(menu.Items, "登录时显示托盘", delegate
+            settings = Item(menu.Items, "登录行为", null, Glyph.Gear);
+            settings.DropDown.Renderer = renderer;
+            settings.DropDown.Font = menuFont;
+            settings.DropDown.Padding = new Padding(2, 5, 2, 5);
+            ((ToolStripDropDownMenu)settings.DropDown).ShowImageMargin = false;
+            ((ToolStripDropDownMenu)settings.DropDown).ShowCheckMargin = true;
+            autoLogin = Item(settings.DropDownItems, "登录时显示托盘", delegate
             {
                 Desktop.AtLogon(!Desktop.AtLogon());
                 Refresh();
-            });
-            autoConnect = Item(menu.Items, "登录时自动连接（回环）", delegate
+            }, Glyph.None);
+            autoConnect = Item(settings.DropDownItems, "登录时自动连接（回环）", delegate
             {
                 bool enable = Desktop.Value("AutoConnect", "1") != "1";
                 Desktop.Save("AutoConnect", enable ? "1" : "0");
                 if (enable)
                     Desktop.AtLogon(true);
                 Refresh();
-            });
+            }, Glyph.None);
             Item(menu.Items, "查看状态", delegate
             {
                 Run(delegate
@@ -429,30 +460,47 @@ namespace SgfgDesktop
                     events.BeginInvoke((Action)delegate
                     {
                         var state = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(raw);
-                        MessageBox.Show("守护服务  " + GuardText(Desktop.S(state, "guard")) + "\n连接状态  " + Desktop.S(state, "phase") + "\n节点  " + Desktop.S(state, "node") + "\n应用代理  127.0.0.1:17888", "SGFG 状态", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        MessageBox.Show("守护服务　" + GuardText(Desktop.S(state, "guard")) + "\n连接状态　" + PhaseText(Desktop.S(state, "phase")) + "\n当前节点　" + Blank(Desktop.S(state, "node")) + "\n应用代理　127.0.0.1:17888", "SGFG 状态", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     });
                 }, null);
-            });
+            }, Glyph.Info);
+            menu.Items.Add(new ToolStripSeparator());
             Item(menu.Items, "退出托盘", delegate
             {
                 ExitThread();
-            });
-            icons["idle"] = Draw(Color.FromArgb(97, 113, 129));
-            icons["on"] = Draw(Color.FromArgb(18, 139, 91));
-            icons["locked"] = Draw(Color.FromArgb(185, 48, 50));
-            icons["pending"] = Draw(Color.FromArgb(187, 127, 18));
+            }, Glyph.Exit);
+
+            icons["idle"] = Art.TrayIcon(Palette.Idle, Palette.Idle, false, -1);
+            icons["on"] = Art.TrayIcon(Palette.Brand, Color.FromArgb(46, 204, 136), true, -1);
+            icons["locked"] = Art.TrayIcon(Palette.Danger, Palette.Danger, true, -1);
+            icons["pending"] = Art.TrayIcon(Palette.Brand, Palette.Amber, true, -1);
+            for (int i = 0; i < 8; i++)
+                busyFrames.Add(Art.TrayIcon(Palette.Brand, Palette.Amber, true, i * 45));
+            int dot = Math.Max(16, SystemInformation.SmallIconSize.Width);
+            dots["idle"] = Art.Draw(Glyph.Dot, Palette.Idle, dot);
+            dots["on"] = Art.Draw(Glyph.Dot, Palette.Brand, dot);
+            dots["locked"] = Art.Draw(Glyph.Dot, Palette.Danger, dot);
+            dots["pending"] = Art.Draw(Glyph.Dot, Palette.Amber, dot);
+            headline.Image = dots["idle"];
+
             icon.Icon = icons["idle"];
             icon.Text = "SGFG";
             icon.ContextMenuStrip = menu;
             icon.Visible = true;
-            icon.DoubleClick += delegate
+            // A single left click opens the main window; right click keeps the menu.
+            icon.MouseClick += delegate(object sender, MouseEventArgs e)
             {
-                ShowManager();
+                if (e.Button == MouseButtons.Left)
+                    ShowMain();
             };
+            icon.BalloonTipClicked += delegate { ShowMain(); };
             menu.Opening += delegate
             {
                 Refresh();
             };
+            menu.Opened += delegate { Art.RoundCorners(menu); };
+            picker.DropDown.Opened += delegate { Art.RoundCorners(picker.DropDown); };
+            settings.DropDown.Opened += delegate { Art.RoundCorners(settings.DropDown); };
             logonPending = logon && Desktop.Value("AutoConnect", "1") == "1";
             timer.Interval = 1350;
             timer.Tick += delegate
@@ -460,6 +508,12 @@ namespace SgfgDesktop
                 Tick();
             };
             timer.Start();
+            spinner.Interval = 110;
+            spinner.Tick += delegate
+            {
+                frame = (frame + 1) % busyFrames.Count;
+                icon.Icon = busyFrames[frame];
+            };
             Refresh();
             if (open) ShowManager();
             Task.Factory.StartNew(delegate {
@@ -478,7 +532,7 @@ namespace SgfgDesktop
             while (picker.DropDownItems.Count>0) picker.DropDownItems[0].Dispose();
             foreach (var value in ids) {
                 string n=value;
-                nodes[n]=Item(picker.DropDownItems,n,delegate{SelectNode(n);});
+                nodes[n]=Item(picker.DropDownItems,"节点 "+n,delegate{SelectNode(n);},Glyph.None);
             }
             Desktop.Save("KnownNodes",String.Join(",",ids));
         }
@@ -488,20 +542,37 @@ namespace SgfgDesktop
             if(!Desktop.UserSession()) { Desktop.Save("NextNode",n); Refresh(); return; }
             Run(delegate { Desktop.Python("switch","--node",n); Desktop.Save("NextNode",n); }, "当前节点为 "+n);
         }
-        void ShowManager()
+        void Launch(string argument)
         {
+            // Ignore the second click of a double click; the GUI is single-instance anyway.
+            if ((DateTime.UtcNow - lastOpen).TotalMilliseconds < 700) return;
+            lastOpen = DateTime.UtcNow;
             string original=Path.Combine(Path.GetDirectoryName(Desktop.Home),@"SGFG-NG\sgfg-ng.exe");
             string exe=File.Exists(original) ? original : Path.Combine(Desktop.Home,"SGFG-Vue.exe");
-            using(var child=Process.Start(new ProcessStartInfo(exe,"--manage"){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(exe)})){}
+            try {
+                using(var child=Process.Start(new ProcessStartInfo(exe,argument){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(exe)})){}
+            } catch(Exception e) {
+                icon.ShowBalloonTip(3500, "SGFG", "无法打开界面：" + e.Message, ToolTipIcon.Warning);
+            }
         }
+        void ShowManager() { Launch("--manage"); }
+        void ShowMain() { Launch(""); }
         internal void ConnectionAction(string action)
         {
             var item=action=="connect"?local:action=="tun"?tun:action=="recover"?recover:stop;
             if(item.Enabled)item.PerformClick();
         }
-        static ToolStripMenuItem Item(ToolStripItemCollection group, string label, Action click)
+        ToolStripMenuItem Item(ToolStripItemCollection group, string label, Action click, Glyph glyph)
         {
             var x = new ToolStripMenuItem(label);
+            x.Padding = new Padding(2, 5, 8, 5);
+            if (glyph != Glyph.None)
+            {
+                var image = Art.Draw(glyph, Palette.Brand, Math.Max(16, SystemInformation.SmallIconSize.Width));
+                glyphs.Add(image);
+                x.Image = image;
+                x.ImageScaling = ToolStripItemImageScaling.None;
+            }
             if (click != null)
                 x.Click += delegate
                 {
@@ -510,25 +581,20 @@ namespace SgfgDesktop
             group.Add(x);
             return x;
         }
-        static Icon Draw(Color c)
+        static string Blank(string s) { return String.IsNullOrEmpty(s) ? "—" : s; }
+        static string PhaseText(string p)
         {
-            using (var b = new Bitmap(32, 32))
-            using (var g = Graphics.FromImage(b))
-            using (var fill = new SolidBrush(c))
-            using (var line = new Pen(Color.White, 2.5f))
+            switch (p)
             {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.Clear(Color.Transparent);
-                Point[] shape = { new Point(16, 1), new Point(29, 7), new Point(27, 20), new Point(21, 27), new Point(16, 31), new Point(8, 25), new Point(4, 18), new Point(3, 7) };
-                g.FillPolygon(fill, shape);
-                g.DrawLines(line, new[] { new Point(9, 16), new Point(14, 21), new Point(24, 10) });
-                IntPtr h = b.GetHicon();
-                try
-                {
-                    using (var temp = Icon.FromHandle(h))
-                        return (Icon)temp.Clone();
-                }
-                finally { DestroyIcon(h); }
+                case "running": return "运行中";
+                case "switching": return "正在切换节点";
+                case "starting": return "正在连接";
+                case "stopping": return "正在断开";
+                case "reloading": return "正在重载规则";
+                case "stopped": return "已停止";
+                case "error": return "出错";
+                case "": case null: return "未连接";
+                default: return p;
             }
         }
         static string GuardText(string g)
@@ -556,6 +622,21 @@ namespace SgfgDesktop
             if (rc != 0)
                 throw new InvalidOperationException("操作未完成。请查看状态。");
         }
+        void Show(string state)
+        {
+            headline.Image = dots[state];
+            renderer.HeaderTint = state == "locked" ? Palette.SakuraSoft : state == "pending" ? Color.FromArgb(250, 241, 220) : state == "on" ? Palette.BrandSoft : Color.FromArgb(240, 244, 241);
+            if (state == "pending")
+            {
+                if (!spinner.Enabled) { frame = 0; icon.Icon = busyFrames[0]; spinner.Start(); }
+            }
+            else
+            {
+                spinner.Stop();
+                if (look != state) icon.Icon = icons[state];
+            }
+            look = state;
+        }
         void Refresh()
         {
             string guard = Desktop.Guard();
@@ -564,13 +645,14 @@ namespace SgfgDesktop
             bool blocked = guard == "LOCKED";
             bool available = guard == "IDLE";
             string phase = Desktop.S(state, "phase");
-            var text = blocked ? "故障阻断中 · 请明确恢复网络" : busy ? "正在处理" : active ? (phase == "running" ? (Desktop.S(state, "mode") == "tun" ? "TUN" : "回环代理") + " · 节点 " + Desktop.S(state, "node") : "正在连接") :
-                        (available ? "已断开 · 守护服务就绪" : GuardText(guard));
+            var text = blocked ? "故障阻断中 · 请明确恢复网络" : busy ? "正在处理…" : active ? (phase == "running" ? (Desktop.S(state, "mode") == "tun" ? "受保护 TUN" : "回环代理") + " · 节点 " + Desktop.S(state, "node") : "正在连接…") :
+                        (available ? "未连接 · 守护服务就绪" : GuardText(guard));
             if (!blocked && phase == "switching")
                 text = "正在切换至节点 " + Desktop.S(state, "switch_target");
             headline.Text = text;
-            icon.Text = "SGFG · " + text;
-            icon.Icon = icons[blocked ? "locked" : busy ? "pending" : active ? "on" : "idle"];
+            var tip = "SGFG · " + text;
+            icon.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
+            Show(blocked ? "locked" : busy || phase == "switching" || (active && phase != "running") ? "pending" : active ? "on" : "idle");
             local.Enabled = !busy && !active && available;
             tun.Enabled = local.Enabled;
             stop.Enabled = !busy && active;
@@ -586,6 +668,7 @@ namespace SgfgDesktop
             if(!nodes.Keys.SequenceEqual(known)) {
                 try {SetNodes(known);}catch(ArgumentException) { }
             }
+            picker.Text = String.IsNullOrEmpty(current) ? "切换节点" : "切换节点（当前 " + current + "）";
             foreach (var kv in nodes)
             {
                 kv.Value.Checked = kv.Key == current;
@@ -669,7 +752,7 @@ namespace SgfgDesktop
                         Refresh();
                         var msg = error ?? success;
                         if (!String.IsNullOrEmpty(msg))
-                            icon.ShowBalloonTip(3500, "SGFG", msg.Length > 230 ? msg.Substring(0, 230) : msg, error == null ? ToolTipIcon.Info : ToolTipIcon.Warning);
+                            icon.ShowBalloonTip(3500, error == null ? "SGFG" : "SGFG · 操作未完成", msg.Length > 230 ? msg.Substring(0, 230) : msg, error == null ? ToolTipIcon.Info : ToolTipIcon.Warning);
                     });
                 }
                 catch (InvalidOperationException) { }
@@ -681,11 +764,21 @@ namespace SgfgDesktop
             {
                 timer.Stop();
                 timer.Dispose();
+                spinner.Stop();
+                spinner.Dispose();
                 icon.Visible = false;
                 icon.Dispose();
                 menu.Dispose();
                 foreach (var kv in icons)
                     kv.Value.Dispose();
+                foreach (var f in busyFrames)
+                    f.Dispose();
+                foreach (var kv in dots)
+                    kv.Value.Dispose();
+                foreach (var b in glyphs)
+                    b.Dispose();
+                menuFont.Dispose();
+                headFont.Dispose();
                 events.Dispose();
                 quit.Dispose();
                 probe.Dispose();

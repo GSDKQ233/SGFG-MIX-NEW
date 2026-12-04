@@ -13,10 +13,28 @@ import (
 
 	"golang.org/x/sys/windows"
 	"sgfg-ng/internal/sockfilter"
+	"sgfg-ng/internal/tunpolicy"
+	"sgfg-ng/internal/tunrun"
 )
 
 func Start(port int, names []string, log func(string, string), options sockfilter.Options) (*Client, error) {
 	request := message{Type: "start", Port: port, Names: names, TCPOnly: options.TCPOnly}
+	return launch(request, log)
+}
+func StartTUN(profile tunpolicy.Profile, port int, secret, endpoint string) (*Client, error) {
+	if !tunpolicy.LabEnabled {
+		return nil, fmt.Errorf("未启用隔离验收构建；不会更改网络")
+	}
+	return launch(message{Type: "tun-start", Policy: &profile, Port: port, Secret: secret, Endpoint: endpoint}, nil)
+}
+func RecoverTUN() error {
+	c, err := launch(message{Type: "tun-recover"}, nil)
+	if err != nil {
+		return err
+	}
+	return c.Close()
+}
+func launch(request message, log func(string, string)) (*Client, error) {
 	if err := validateStart(request); err != nil {
 		return nil, err
 	}
@@ -25,6 +43,14 @@ func Start(port int, names []string, log func(string, string), options sockfilte
 		return nil, err
 	}
 	helper := filepath.Join(filepath.Dir(exe), helperName)
+	if request.Type != "start" {
+		if err := tunrun.VerifyAppImage(exe); err != nil {
+			return nil, err
+		}
+		if err := tunrun.VerifyAppImage(helper); err != nil {
+			return nil, err
+		}
+	}
 	if fi, err := os.Stat(helper); err != nil || fi.IsDir() {
 		return nil, fmt.Errorf("缺少驱动 helper，请保留主程序同目录的 %s", helperName)
 	}

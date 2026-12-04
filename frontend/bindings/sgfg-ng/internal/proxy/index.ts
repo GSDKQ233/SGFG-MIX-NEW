@@ -6,5 +6,7 @@ export {
     PingResult,
     RelayOptions,
     SelectResult,
-    StatusInfo
+    StatusInfo,
+    TUNRequest,
+    TUNStatus
 } from "./models.js";

@@ -1,15 +1,13 @@
 module sgfg-ng
 
-go 1.26.0
-
-toolchain go1.26.8
+go 1.27.4
 
 require (
 	github.com/go-gost/core v0.3.1
 	github.com/go-gost/x v0.5.5
 	github.com/wailsapp/wails/v3 v3.0.0-alpha2.117
-	github.com/zjl88858/oh-my-hysteria/core/v2 v2.0.0-00010101000000-000000000000
-	github.com/zjl88858/oh-my-hysteria/extras/v2 v2.0.0-00010101000000-000000000000
+	github.com/zjl88858/oh-my-hysteria/core/v2 v2.0.0-20261203133340-a532ac9acb19
+	github.com/zjl88858/oh-my-hysteria/extras/v2 v2.0.0-20261203133340-a532ac9acb19
 	golang.org/x/net v0.57.0
 	golang.org/x/sys v0.47.0
 )
@@ -24,7 +22,7 @@ require (
 	github.com/adrg/xdg v0.5.3 // indirect
 	github.com/alecthomas/units v0.0.0-20211218093645-b94a6e3cc137 // indirect
 	github.com/andybalholm/brotli v1.1.0 // indirect
-	github.com/apernet/quic-go v0.63.1-0.20261004180939-a10df75c260c // indirect
+	github.com/apernet/quic-go v0.65.1-0.20261109005002-2895f039137a // indirect
 	github.com/asaskevich/govalidator v0.0.0-20210307081110-f21760c49a8d // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect

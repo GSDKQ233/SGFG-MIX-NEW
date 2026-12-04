@@ -6,13 +6,14 @@ import (
 )
 
 func TestConfiguredOMHYNodesAndModes(t *testing.T) {
-	if len(Nodes) != 2 || Nodes[0].Name == "" || Nodes[1].Name == "" || Nodes[0].Name == Nodes[1].Name {
-		t.Fatal("expected two distinct nodes")
-	}
+	// Exercise selection fully without requiring private production endpoints.
+	n1, n2 := omhyTestNode(), omhyTestNode()
+	n1.Name, n2.Name = "test-one", "test-two"
+	nodes := []Node{n1, n2}
 	for _, mode := range []Transport{TransportOMHYDirect, TransportOMHYTurtleor} {
 		min, max := mode.portRange()
 		for i := 0; i < 64; i++ {
-			sel, err := SelectNode(mode)
+			sel, err := selectNodeExcludingFrom(nodes, mode, nil)
 			if err != nil || sel.Port < min || sel.Port > max {
 				t.Fatal("mode/port selection failed", mode, err)
 			}
@@ -20,13 +21,13 @@ func TestConfiguredOMHYNodesAndModes(t *testing.T) {
 				t.Fatal("invalid configured Blink parameters")
 			}
 		}
-		sel, err := SelectNodeExcluding(mode, map[string]bool{Nodes[0].Name: true})
-		if err != nil || sel.Node.Name != Nodes[1].Name {
+		sel, err := selectNodeExcludingFrom(nodes, mode, map[string]bool{nodes[0].Name: true})
+		if err != nil || sel.Node.Name != nodes[1].Name {
 			t.Fatal("node exclusion failed")
 		}
 	}
 	for _, old := range []Transport{"webtransport", "hysteria2", "turtleor", "invalid"} {
-		if _, err := BuildSelection(old, Nodes[0]); err == nil {
+		if _, err := BuildSelection(old, nodes[0]); err == nil {
 			t.Fatal("retired mode accepted", old)
 		}
 	}
@@ -44,7 +45,7 @@ func TestBlinkConfigMapsAllOptionsAndExplicitZeros(t *testing.T) {
 	}
 	turtleor := b
 	turtleor.Password = "turtle-test-secret-012345"
-	sel, err := BuildSelection(TransportOMHYTurtleor, Node{Name: "test", DirectBlink: b, TurtleorBlink: turtleor})
+	sel, err := BuildSelection(TransportOMHYTurtleor, Node{Name: "test", Host: "example.invalid", Password: "test-auth", DirectBlink: b, TurtleorBlink: turtleor})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,6 +71,23 @@ func TestBlinkConfigRejectsInvalidOptionsWithoutLeakingSecrets(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), b.Password) {
 			t.Fatal("configuration error leaked a secret")
+		}
+	}
+}
+
+func TestUnconfiguredNodesCannotBeSelected(t *testing.T) {
+	valid := omhyTestNode()
+	nodes := []Node{{Name: "empty-public-slot"}, valid}
+	for _, mode := range []Transport{TransportOMHYDirect, TransportOMHYTurtleor} {
+		if _, err := BuildSelection(mode, nodes[0]); err == nil {
+			t.Fatal("blank node accepted")
+		}
+		if _, err := selectNodeExcludingFrom(nodes[:1], mode, nil); err == nil {
+			t.Fatal("only blank nodes in source checkout")
+		}
+		s, err := selectNodeExcludingFrom(nodes, mode, nil)
+		if err != nil || s.Node.Name != valid.Name {
+			t.Fatal("valid, explicitly configured node not selected", err)
 		}
 	}
 }

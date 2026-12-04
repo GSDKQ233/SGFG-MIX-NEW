@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"sgfg-ng/internal/sockfilter"
+	"sgfg-ng/internal/tunpolicy"
 )
 
 const helperName = "sgfg-driver-helper.exe"
@@ -21,13 +22,16 @@ const startupTimeout = 45 * time.Second
 const cleanupTimeout = 35 * time.Second
 
 type message struct {
-	Version int      `json:"version"`
-	Type    string   `json:"type"`
-	Port    int      `json:"port,omitempty"`
-	Names   []string `json:"names,omitempty"`
-	TCPOnly bool     `json:"tcpOnly,omitempty"`
-	Level   string   `json:"level,omitempty"`
-	Text    string   `json:"text,omitempty"`
+	Version  int                `json:"version"`
+	Type     string             `json:"type"`
+	Port     int                `json:"port,omitempty"`
+	Names    []string           `json:"names,omitempty"`
+	TCPOnly  bool               `json:"tcpOnly,omitempty"`
+	Level    string             `json:"level,omitempty"`
+	Text     string             `json:"text,omitempty"`
+	Policy   *tunpolicy.Profile `json:"policy,omitempty"`
+	Secret   string             `json:"secret,omitempty"`
+	Endpoint string             `json:"endpoint,omitempty"`
 }
 
 type connection interface {
@@ -107,6 +111,27 @@ func (w *wire) receive(timeout time.Duration) (message, error) {
 }
 
 func validateStart(m message) error {
+	if m.Type == "tun-recover" {
+		if m.Policy != nil || m.Secret != "" || m.Endpoint != "" || m.Port != 0 || len(m.Names) != 0 || m.TCPOnly {
+			return errors.New("无效的恢复操作")
+		}
+		return nil
+	}
+	if m.Type == "tun-start" {
+		if m.Policy == nil || len(m.Names) != 0 || m.TCPOnly {
+			return errors.New("无效的 TUN 操作")
+		}
+		if err := m.Policy.Validate(); err != nil {
+			return err
+		}
+		if m.Policy.HasProcess() {
+			return errors.New("进程路径仅可预演，实机验证前不允许激活")
+		}
+		return tunpolicy.ValidateBridge(m.Port, m.Secret, m.Endpoint)
+	}
+	if m.Policy != nil || m.Secret != "" || m.Endpoint != "" {
+		return errors.New("意外的 TUN 字段")
+	}
 	if m.Type != "start" || m.Port < 1 || m.Port > 65535 {
 		return errors.New("无效的进程代理启动请求")
 	}

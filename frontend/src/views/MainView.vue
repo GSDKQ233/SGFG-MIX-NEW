@@ -9,6 +9,19 @@ import CandyButton from '../components/CandyButton.vue'
 import ModalDialog from '../components/ModalDialog.vue'
 import TitleBar from '../components/TitleBar.vue'
 import TurtleRunner from '../components/TurtleRunner.vue'
+import { desktop, type State as DesktopState } from '../desktopBridge'
+
+const emit = defineEmits<{(e:'manage'):void}>()
+const desktopState = ref<DesktopState>({active:false})
+let desktopTimer: number | undefined
+let desktopReading = false
+async function refreshDesktop() {
+  if (desktopReading || document.hidden || location.hash === '#/manage') return
+  desktopReading = true
+  try { desktopState.value = await desktop<DesktopState>('status') } catch {} finally { desktopReading = false }
+}
+onMounted(() => { void refreshDesktop(); desktopTimer=window.setInterval(refreshDesktop,4000) })
+onUnmounted(() => window.clearInterval(desktopTimer))
 
 interface TransportItem {
   key: string
@@ -53,8 +66,9 @@ const optSocks5 = ref(false)
 const optAllowLan = ref(false)
 const optCustomPort = ref(0)
 const processProxyActive = ref(false)
+const tunActive = ref(false)
 const endpoint = computed(() => `${optAllowLan.value ? '0.0.0.0' : '127.0.0.1'}:${connected.value ? localPort.value : optCustomPort.value || 7788}`)
-const statusText = computed(() => connecting.value ? (connected.value ? '正在断开' : '正在连接') : connected.value ? '已连接' : scanning.value ? '正在选择节点' : '未连接')
+const statusText = computed(() => connecting.value ? (connected.value ? '正在断开' : '正在连接') : connected.value ? (tunActive.value ? 'TUN 已启动 · 流量待验' : '已连接') : scanning.value ? '正在选择节点' : '未连接')
 
 async function copyEndpoint() {
   try {
@@ -185,7 +199,7 @@ function openOptions() {
 let pingTimer: number | undefined
 
 async function refreshLatency() {
-  if (!nodeName.value) return
+  if (!nodeName.value || tunActive.value) return
   try {
     const res = await api.pingSelected()
     if (res.err) return
@@ -216,6 +230,7 @@ onMounted(async () => {
     void refreshTraffic()
     connected.value = s.state === 'connected'
     processProxyActive.value = s.processProxy
+    tunActive.value = s.transport === 'tun'
     if (s.localPort) localPort.value = s.localPort
     if (s.nodeLabel && connected.value) {
       nodeLabel.value = s.nodeLabel
@@ -243,6 +258,7 @@ onMounted(async () => {
     const s = await api.status()
     connected.value = s.state === 'connected'
     processProxyActive.value = s.processProxy
+    tunActive.value = s.transport === 'tun'
     if (s.localPort) localPort.value = s.localPort
     if (s.transport) {
       activeTransport.value = s.transport
@@ -271,6 +287,7 @@ onUnmounted(() => {
           <h1>神龟翻滚</h1>
         </div>
         <div class="header-trail" aria-hidden="true"><TurtleRunner /></div>
+        <button class="manage-link" aria-label="桌面管理" @click="emit('manage')">桌面管理<span v-if="desktopState.active"> · {{desktopState.node}}</span></button>
         <button class="settings-btn" title="偏好设置" aria-label="偏好设置" @click="openOptions">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3" fill="currentColor" stroke="none"/><circle cx="15" cy="17" r="3" fill="currentColor" stroke="none"/></svg>
         </button>
@@ -318,7 +335,7 @@ onUnmounted(() => {
             <button class="copy-address" title="复制代理地址" aria-label="复制代理地址" @click="copyEndpoint">{{ endpoint }}<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="5" y="5" width="8" height="8" rx="2"/><path d="M10 3V2H2v8h1"/></svg></button>
           </div>
           <CandyButton class="connect-btn" :variant="connected ? 'danger' : 'primary'" :loading="connecting"
-            :disabled="!activeTransport || scanning" :aria-label="connecting ? statusText : connected ? '断开连接' : '建立连接'" @click="toggleConnect">
+            :disabled="(!activeTransport && !connected) || scanning" :aria-label="connecting ? statusText : connected ? '断开连接' : '建立连接'" @click="toggleConnect">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 3v9M6.3 5.8a8 8 0 1 0 11.4 0"/></svg>
             {{ connected ? '断开连接' : '建立连接' }}
           </CandyButton>
@@ -340,6 +357,7 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.manage-link {flex:none;cursor:pointer;border:1px solid #b8d9c3;background:#f4fbf5;color:#226442;font:inherit;font-weight:600;border-radius:11px;padding:7px 11px}
 .win { height: 100%; display: flex; flex-direction: column; }
 .dashboard { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 16px; padding: 20px 28px 12px; overflow-y: auto; width: 100%; max-width: 1120px; margin: 0 auto; }
 .dashboard-header { display: flex; align-items: center; gap: 24px; flex: none; }

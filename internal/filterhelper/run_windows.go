@@ -9,7 +9,10 @@ import (
 	"strings"
 
 	"golang.org/x/sys/windows"
+	"path/filepath"
 	"sgfg-ng/internal/sockfilter"
+	"sgfg-ng/internal/tunpolicy"
+	"sgfg-ng/internal/tunrun"
 )
 
 // Run is exclusively for the headless, elevated executable. It never creates
@@ -53,7 +56,32 @@ func Run(pipe string, parentPID uint32) error {
 		}
 	}()
 	defer func() { windows.SetEvent(stop); <-watchDone }()
-	return serve(f, parentPID, func(port int, names []string, log func(string, string), opts sockfilter.Options) (filterSession, error) {
+	return serveMode(f, parentPID, func(port int, names []string, log func(string, string), opts sockfilter.Options) (filterSession, error) {
 		return sockfilter.Start(port, names, log, opts)
+	}, func(m message) (tunSession, error) {
+		// Never trust a GUI-supplied executable path; pin the OS-verified process handle.
+		gui, err := processPath(parent)
+		if err != nil {
+			return nil, err
+		}
+		if !strings.EqualFold(filepath.Base(gui), "sgfg-ng.exe") {
+			return nil, errors.New("TUN 请求并非来自已安装的 SGFG GUI")
+		}
+		if err := tunrun.VerifyAppImage(gui); err != nil {
+			return nil, err
+		}
+		if err := tunrun.VerifyAppImage(exe); err != nil {
+			return nil, err
+		}
+		if m.Type == "tun-recover" {
+			if err := tunrun.Recover(); err != nil {
+				return nil, err
+			}
+			return recoveryDone{}, nil
+		}
+		if !tunpolicy.LabEnabled {
+			return nil, errors.New("当前不是隔离验收构建，不允许启动 TUN")
+		}
+		return tunrun.Run(*m.Policy, m.Port, m.Secret, m.Endpoint, gui)
 	})
 }

@@ -9,3 +9,8 @@ build/ios/xcode/overlay.json
 build/ios/xcode/gen/
 build/android/overlay.json
 build/android/gen/
+# Generated only by the hash-pinned dependency bootstrap. Never publish vendor snapshots.
+/third_party/oh-my-hysteria/
+/third_party/.omhy-*/
+__pycache__/
+/rsrc_windows_amd64.syso

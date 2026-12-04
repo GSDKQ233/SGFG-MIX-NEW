@@ -218,5 +218,99 @@ export class StatusInfo {
     }
 }
 
+export class TUNRequest {
+    "transport": string;
+    "tlsHost": string;
+    "endpoint": string;
+    "auth": string;
+    "transportPassword": string;
+    "requirePQC": boolean;
+    "pqcGroup": string;
+    "requireMLDSA": boolean;
+    "consent": boolean;
+
+    /** Creates a new TUNRequest instance. */
+    constructor($$source: Partial<TUNRequest> = {}) {
+        if (!("transport" in $$source)) {
+            this["transport"] = "";
+        }
+        if (!("tlsHost" in $$source)) {
+            this["tlsHost"] = "";
+        }
+        if (!("endpoint" in $$source)) {
+            this["endpoint"] = "";
+        }
+        if (!("auth" in $$source)) {
+            this["auth"] = "";
+        }
+        if (!("transportPassword" in $$source)) {
+            this["transportPassword"] = "";
+        }
+        if (!("requirePQC" in $$source)) {
+            this["requirePQC"] = false;
+        }
+        if (!("pqcGroup" in $$source)) {
+            this["pqcGroup"] = "";
+        }
+        if (!("requireMLDSA" in $$source)) {
+            this["requireMLDSA"] = false;
+        }
+        if (!("consent" in $$source)) {
+            this["consent"] = false;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TUNRequest instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TUNRequest {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new TUNRequest($$parsedSource as Partial<TUNRequest>);
+    }
+}
+
+export class TUNStatus {
+    "lab": boolean;
+    "active": boolean;
+    "recoverySuggested": boolean;
+    "upstream": string;
+    "tcp": string;
+    "udp": string;
+
+    /** Creates a new TUNStatus instance. */
+    constructor($$source: Partial<TUNStatus> = {}) {
+        if (!("lab" in $$source)) {
+            this["lab"] = false;
+        }
+        if (!("active" in $$source)) {
+            this["active"] = false;
+        }
+        if (!("recoverySuggested" in $$source)) {
+            this["recoverySuggested"] = false;
+        }
+        if (!("upstream" in $$source)) {
+            this["upstream"] = "";
+        }
+        if (!("tcp" in $$source)) {
+            this["tcp"] = "";
+        }
+        if (!("udp" in $$source)) {
+            this["udp"] = "";
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TUNStatus instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TUNStatus {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new TUNStatus($$parsedSource as Partial<TUNStatus>);
+    }
+}
+
 // Private type creation functions
 const $$createType0 = $Create.Array($Create.Any);

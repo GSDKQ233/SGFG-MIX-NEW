@@ -4,6 +4,8 @@ A proxy client for Windows, written in Go. [oh-my-hysteria](https://github.com/z
 
 **Current version: v12.1**
 
+Windows Desktop 1.3 adds rules, nodes, route diagnostics and Geo updates to the Vue GUI. [Management source and local build instructions](desktop/windows/README.md).
+
 ### What's new in v12.1
 
 - Support direct Administrator logon and already-elevated desktops: an elevated GUI must match the current desktop Shell's user SID and Windows session ID, and the Shell must itself be elevated. Administrator Protection's isolated account and separate elevation above an ordinary desktop remain blocked.
@@ -75,7 +77,7 @@ The settings schema is now **version 2**. On startup, valid version-1 plaintext 
 
 ## Tech Stack
 
-- **Backend**: Go 1.26+ (preferred toolchain 1.26.8)
+- **Backend**: Go 1.27.4 (the pinned OMHY modules also require this version)
   - `github.com/zjl88858/oh-my-hysteria/core/v2` + `extras/v2` — OMHY client + full Blink wrapper
   - OMHY's local `github.com/apernet/quic-go` fork — required transport hooks; not the stock module
   - `github.com/go-gost/x` — local SS relay only, with no WebTransport dialer registered
@@ -84,7 +86,7 @@ The settings schema is now **version 2**. On startup, valid version-1 plaintext 
 - **Frontend**: Vue 3 + TypeScript + Vite, Bun as package manager, `@wailsio/runtime`
 - **Optional process filtering**: NetFilter SDK SockFilter C API (Windows x64). This is a **commercial, separately licensed dependency**, not an open-source component of SGFG. Obtain appropriate runtime/driver distribution rights from the vendor.
 
-> OMHY is pinned at commit **`22b2f02784138663c13e1a0e9e0a06c5dc202dbf`** (v1.0.0-20261029) under `third_party/oh-my-hysteria/`. Root `replace` directives select the bundled core, extras and QUIC fork. Preserve that directory, including all nested third-party code and licenses. Do not replace just the transport with stock quic-go or update the snapshot independently of server compatibility tests.
+> SGFG's **Windows GUI** uses [OMHY v1.4.0](https://github.com/zjl88858/oh-my-hysteria/tree/a532ac9acb19b06ff6e7d729686841f7d314ac0b), commit `a532ac9acb19b06ff6e7d729686841f7d314ac0b`. Run `python build/bootstrap_omhy.py` from a fresh checkout; it uses HTTPS, needs no GitHub sign-in, checks all 808 selected source/notice files against a pinned SHA-256 manifest and installs them under `third_party/oh-my-hysteria/`. The root Go module replaces core, extras and the **matching, patched QUIC** together. Stock Hysteria/quic-go, the upstream CLI and the separate historical TUI are not substitutes. See [transport build and verification](build/TRANSPORT.md) for offline preparation, PQC policy and binary-release limits.
 
 ## Node Configuration
 
@@ -122,9 +124,10 @@ Turtleor is an OMHY server-side egress variant; the Windows client does not crea
 | Requirement | Version |
 |---|---|
 | OS | Windows 10/11 (sysproxy and ICMP ping are Windows-only implementations) |
-| Go | 1.26+; preferred toolchain 1.26.8 (per `go.mod`) |
+| Go | 1.27.4 (the CI toolchain; see `go.mod`) |
+| Python | 3.9+ for the source bootstrap; no pip packages required |
 | Bun | 1.x, available in `PATH` |
-| Wails CLI | `v3.0.0-alpha2.117`, compiled using Go 1.26+; an older CLI binary built with Go 1.25 cannot fully type-check the new core when generating bindings |
+| Wails CLI | `v3.0.0-alpha2.117`, compile using Go 1.27.4 so the binary can type-check the pinned core when generating bindings |
 | WebView2 Runtime | required at runtime (preinstalled on most Win10/11 systems) |
 | Administrator privileges | Launch the GUI normally, not as administrator. Only the separate process-filter helper requests UAC when connecting in process-proxy mode; UAC/security policies are not bypassed |
 | NetFilter SDK (optional) | Compatible x64 SockFilter C API DLL and a driver whose signature is accepted by the target Windows system |
@@ -133,7 +136,8 @@ Turtleor is an OMHY server-side egress variant; the Windows client does not crea
 
 ```powershell
 # install frontend dependencies (first time only)
-cd frontend; bun install; cd ..
+python build/bootstrap_omhy.py
+cd frontend; bun install --frozen-lockfile; cd ..
 
 # production build: generates bindings, builds the frontend with bun,
 # generates icons/syso, and compiles the exe

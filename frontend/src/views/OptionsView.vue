@@ -7,12 +7,15 @@ import { showToast } from '../toast'
 import CandyToggle from '../components/CandyToggle.vue'
 import CandyInput from '../components/CandyInput.vue'
 import ModalDialog from '../components/ModalDialog.vue'
+import TunPanel from '../components/TunPanel.vue'
 import TitleBar from '../components/TitleBar.vue'
+import { openManagement } from '../desktopBridge'
 
 const connected = ref(false)
 const section = ref('general')
 const sections = [
   { key: 'general', label: '常规' },
+  { key: 'tun', label: 'TUN 分流' },
   { key: 'process', label: '进程代理' },
   { key: 'relay', label: '局域网中继' },
 ]
@@ -253,6 +256,7 @@ onMounted(async () => {
     <div class="opt-body">
       <header class="options-header"><h1>偏好设置</h1></header>
       <nav class="settings-nav" aria-label="设置分区">
+        <button type="button" @click="openManagement().catch(e=>showToast('error',String(e)))">桌面管理</button>
         <button v-for="item in sections" :key="item.key" :class="{ active: section === item.key }" :aria-pressed="section === item.key" @click="section = item.key">{{ item.label }}<i v-if="(item.key === 'relay' && relayUnsaved) || (item.key !== 'relay' && unsaved)" class="draft-dot" aria-label="有未保存的修改"></i></button>
       </nav>
 
@@ -265,6 +269,7 @@ onMounted(async () => {
         <div v-if="unsaved && !saving" class="action-row"><button class="save-processes" :disabled="!ready || connected" @click="onPortCommit">保存设置</button><button class="save-processes secondary" @click="discardDraft">撤销修改</button></div>
       </section>
 
+      <TunPanel v-if="section === 'tun'" class="card panel" />
       <section v-show="section === 'process'" class="card panel" aria-label="进程代理">
         <CandyToggle v-model="optProcessProxy" label="启用进程代理" :disabled="!ready || saving || connected" @change="onProcessProxyChange" />
         <label class="field-label" for="process-names">进程文件名</label>

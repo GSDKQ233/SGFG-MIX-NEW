@@ -17,7 +17,7 @@ type ProxyService struct {
 	optWin *application.WebviewWindow
 }
 
-const Version = "v12.1"
+const Version = "v12.1 · Desktop 1.3"
 
 func NewProxyService(mgr *proxy.Manager) *ProxyService {
 	return &ProxyService{mgr: mgr}

@@ -97,7 +97,7 @@ function sync(){if(dirty.value){tell('请先保存规则草稿',true);return}con
 function editNode(n?:Node){nodeEdit.value={id:n?.id||'',server:n?.server||'',sni:n?.sni||'',port:String(n?.port||443),auth:'',transportPassword:'',default:!!n&&n.id===summary.value?.nodes.default,add:!n};dialog.value='node'}
 async function saveNode(){
  const n=nodeEdit.value,id=n.id.trim().toUpperCase()
- if(!/^[A-Z0-9][A-Z0-9_-]{0,23}$/.test(id)||!n.server.trim()||!Number.isInteger(Number(n.port))||Number(n.port)<1||Number(n.port)>65535){tell('节点名称只能用字母、数字、- 和 _，端口在 1 到 65535 之间',true);return}
+ if(!/^[A-Z0-9][A-Z0-9_-]{0,23}$/.test(id)||!n.server.trim()||!Number.isInteger(Number(n.port))||Number(n.port)<1||Number(n.port)>65535){tell('请填写服务器；节点名称只能用字母、数字、- 和 _，端口在 1 到 65535 之间',true);return}
  if(n.add&&summary.value?.nodes.items.some(x=>x.id===id)){tell('这个节点名称已经有了',true);return}
  const result=await run('保存节点',()=>desktop('node-save',{...n,id,revision:summary.value?.nodes.revision}),true)
  if(result){selectedNode.value=id;close()}

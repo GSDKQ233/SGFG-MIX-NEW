@@ -16,11 +16,11 @@ async function status(){state.value=await tunCall<State>('State')}
 async function go(job:()=>Promise<void>){if(busy.value)return;busy.value=true;warning.value=false;message.value='';try{await job()}catch(e){message.value=String(e);warning.value=true}finally{busy.value=false}}
 onMounted(()=>{void go(async()=>{saved.value=policy.value=await tunCall<string>('Policy');await status();const f=await tunCall<Floor>('Floor');pqc.value=!!f.requirePQC;group.value=f.pqcGroup??'';mldsa.value=!!f.requireMLDSA});timer=window.setInterval(()=>{void status().catch(()=>{})},3000)})
 onUnmounted(()=>{clearInterval(timer);auth.value='';tp.value=''})
-async function readFile(ev:Event){const input=ev.target as HTMLInputElement;const f=input.files?.[0];input.value='';if(!f)return;await go(async()=>{if(f.size>28672)throw Error('文件不能超过 28 KiB');policy.value=await tunCall<string>('Validate',await f.text());message.value='格式没问题，保存后生效。'})}
+async function readFile(ev:Event){const input=ev.target as HTMLInputElement;const f=input.files?.[0];input.value='';if(!f)return;await go(async()=>{if(f.size>28672)throw Error('文件不能超过 28 KiB');policy.value=await tunCall<string>('Validate',await f.text());message.value='格式没问题。保存后，下次启动 TUN 时使用。'})}
 function rows():{rules:unknown[];[k:string]:unknown}{const p=JSON.parse(policy.value);if(!Array.isArray(p.rules))throw Error('规则文件里缺少 rules 列表');return p}
 const ruleList=computed(()=>{try{return rows().rules.map((r:any)=>String(r.id??'?'))}catch{return []}})
 function move(i:number,delta:number){const p=rows();const j=i+delta;if(j<0||j>=p.rules.length)return;[p.rules[i],p.rules[j]]=[p.rules[j],p.rules[i]];policy.value=JSON.stringify(p,null,2)}
-function example(){void go(async()=>{policy.value=await tunCall<string>('Example');message.value='示例已放进编辑区，保存后生效。'})}
+function example(){void go(async()=>{policy.value=await tunCall<string>('Example');message.value='示例已放进编辑区，还没有保存。'})}
 function validate(){void go(async()=>{policy.value=await tunCall<string>('Validate',policy.value);message.value='规则检查通过。'})}
 function save(){void go(async()=>{policy.value=saved.value=await tunCall<string>('Save',policy.value);message.value='已保存。需要时可以回滚到上一版。'})}
 function rollback(){void go(async()=>{policy.value=saved.value=await tunCall<string>('Rollback');message.value='已回滚到上一版规则。'})}
@@ -55,7 +55,7 @@ function recover(){void go(async()=>{if(!confirmRecovery.value)throw Error('请�
 </div>
 <details class="fold"><summary>TUN 连接的加密要求</summary><div class="fold-body"><label class="check-row"><input v-model="pqc" type="checkbox">要求 PQC 密钥交换</label><label class="field-label">指定密钥交换组（可选）<input class="field" v-model.trim="group"></label><label class="check-row"><input v-model="mldsa" type="checkbox">要求 ML-DSA 证书</label><label class="check-row"><input v-model="unlock" type="checkbox">我确认要修改安全锁</label><div class="actions"><button class="btn plain sm" :disabled="busy||state.active" @click="floor">保存安全锁</button></div></div></details>
 <div class="facts"><div><small>TUN</small><strong>{{state.active?'已启动':'未启动'}}</strong></div><div><small>上游</small><strong>{{state.upstream}}</strong></div><div><small>TCP</small><strong>{{state.tcp}}</strong></div><div><small>UDP</small><strong>{{state.udp}}</strong></div></div>
-<label class="check-row consent" :class="{off:!state.lab}"><input v-model="consent" type="checkbox" :disabled="!state.lab">我在测试机上操作</label><p class="note consent-note">异常退出后整台电脑会保持断网，需要回到这里手动恢复。</p>
+<label class="check-row consent" :class="{off:!state.lab}"><input v-model="consent" type="checkbox" :disabled="!state.lab">我在测试机上操作</label><p class="note consent-note">运行中关闭窗口或程序异常退出，整台电脑会保持断网。请先点「停止并恢复网络」再关闭。</p>
 <div class="actions"><button class="btn" :disabled="!state.lab||busy||state.active||!consent||dirty" @click="start"><span v-if="busy" class="spin" aria-hidden="true"></span>启动 TUN</button><button class="btn danger" :disabled="!state.active||busy" @click="stop">停止并恢复网络</button></div>
 <details class="fold"><summary>异常退出后恢复网络</summary><div class="fold-body"><label class="check-row"><input v-model="confirmRecovery" type="checkbox">我确认解除隔离，解除后直连流量不再受保护</label><div class="actions"><button class="btn danger sm" :disabled="!confirmRecovery||busy||state.active" @click="recover">解除 SGFG 隔离</button></div></div></details></div>
 </Transition>

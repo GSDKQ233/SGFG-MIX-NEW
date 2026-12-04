@@ -203,7 +203,7 @@ func (m *Manager) StartTUN(cfg TUNRequest) error {
 	a, e := netip.ParseAddrPort(inst.Addr())
 	if e != nil || !a.Addr().IsLoopback() {
 		inst.Close()
-		return errors.New("本机通道没有绑定到 127.0.0.1")
+		return errors.New("本机通道没有绑定到本机地址")
 	}
 	if e := m.setTUNMarker(true); e != nil {
 		inst.Close()
@@ -286,7 +286,7 @@ func (h *tunHealth) log(level, msg string) {
 }
 func (h *tunHealth) current() string {
 	if h.authenticated.Load() {
-		return "本次连接已通过节点认证"
+		return "本次连接中节点认证成功过"
 	}
 	return "等待第一条代理流量"
 }

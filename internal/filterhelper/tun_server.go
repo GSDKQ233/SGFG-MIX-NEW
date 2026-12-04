@@ -55,7 +55,7 @@ func serveTUN(w *wire, m message, start tunOp) error {
 			// Do not turn a simultaneous engine failure into an implicit release.
 			select {
 			case <-s.Done():
-				return errors.New("TUN 意外退出，网络仍在隔离中")
+				return errors.New("TUN 意外退出，隔离规则可能还在")
 			default:
 			}
 			stop()

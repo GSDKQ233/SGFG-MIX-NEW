@@ -142,12 +142,12 @@ function connection(action:string){void run('更新连接状态',async()=>{await
         <div class="actions"><label class="inline">登录节点<select class="field" v-model="prefs.loginNode"><option v-for="n in summary?.nodes.items" :key="n.id">{{n.id}}</option><option value="@last">上次连接的节点</option></select></label><button class="btn soft sm" @click="run('保存登录设置',()=>desktop('prefs-save',prefs),true)">保存登录设置</button></div>
       </div>
     </div>
-    <div v-else-if="tab==='规则'" key="rules" class="pane">
+    <div v-else-if="tab==='规则'" key="rules" class="pane fill">
       <div class="heading"><h2>分流规则</h2><span class="pill" :class="{warn:dirty}">{{rules.length}} 条{{dirty?' · 草稿未应用':''}}</span></div>
-      <div class="actions toolbar"><input class="field search" v-model="filter" type="search" placeholder="筛选域名、进程或规则集" aria-label="筛选规则"/><button class="btn soft sm" @click="editRule(true)">新增</button><button class="btn plain sm" :disabled="sel<0" @click="editRule(false)">编辑</button><button class="btn plain sm" :disabled="sel<0" @click="rules.splice(sel,1);sel=-1;dirty=true">移除</button><button class="btn plain sm icon" title="上移" aria-label="上移" :disabled="sel<1" @click="move(-1)">↑</button><button class="btn plain sm icon" title="下移" aria-label="下移" :disabled="sel<0||sel>=rules.length-1" @click="move(1)">↓</button></div>
+      <div class="actions toolbar"><input class="field search" v-model="filter" type="search" placeholder="筛选域名、进程或规则集" aria-label="筛选规则"/><button class="btn soft sm" @click="editRule(true)">新增</button><button class="btn plain sm" :disabled="sel<0" :title="sel<0?'先选中一行':''" @click="editRule(false)">编辑</button><button class="btn plain sm" :disabled="sel<0" :title="sel<0?'先选中一行':''" @click="rules.splice(sel,1);sel=-1;dirty=true">移除</button><span class="seg-pair"><button class="btn plain sm icon" :title="sel<0?'先选中一行':'上移'" aria-label="上移" :disabled="sel<1" @click="move(-1)"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 10 4-4 4 4"/></svg></button><button class="btn plain sm icon" :title="sel<0?'先选中一行':'下移'" aria-label="下移" :disabled="sel<0||sel>=rules.length-1" @click="move(1)"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button></span></div>
       <div class="table-wrap rules-table"><table><thead><tr><th>#</th><th>条件</th><th>匹配值</th><th>动作</th></tr></thead><tbody><tr v-for="r in displayed" :key="r.index" :class="{picked:r.index===sel}" tabindex="0" @click="sel=r.index" @keydown.enter="sel=r.index;editRule(false)" @dblclick="sel=r.index;editRule(false)"><td class="num">{{r.index+1}}</td><td>{{fieldLabels[r.key]||r.key}}</td><td class="val">{{r.value}}<small v-if="r.earlier">同条件也见 #{{r.earlier}}</small></td><td><span class="act" :class="r.action">{{r.action}}</span></td></tr><tr v-if="!displayed.length"><td colspan="4" class="empty">{{filter?'没有匹配的规则':'还没有规则'}}</td></tr></tbody></table></div>
-      <div class="actions"><label class="inline">兜底<select class="field" v-model="final" @change="dirty=true"><option>omhy</option><option>direct</option></select></label><button class="btn sm" :disabled="!dirty" @click="saveRules">校验并应用</button><button class="btn plain sm" :disabled="!dirty" @click="confirmDo('放弃未保存的规则？',()=>void run('重新载入规则',()=>refresh(true)))">放弃草稿</button><button class="btn plain sm" @click="confirmDo('还原上次保存的规则？',()=>void run('回滚规则',()=>desktop('rules-undo',{revision}),true,true))">回滚</button><button class="btn soft sm" @click="sync">同步到受保护 TUN…</button></div>
-      <p class="meta">回环 <code>{{shortVersion(summary?.revision)}}</code>　受保护 TUN <code>{{shortVersion(summary?.machinePolicy)}}</code>　双击行可编辑</p>
+      <div class="actions rule-bar"><label class="inline">兜底<select class="field" v-model="final" @change="dirty=true"><option>omhy</option><option>direct</option></select></label><button class="btn sm" :disabled="!dirty" :title="dirty?'':'修改规则后可应用'" @click="saveRules">校验并应用</button><button class="btn quiet sm" :disabled="!dirty" @click="confirmDo('放弃未保存的规则？',()=>void run('重新载入规则',()=>refresh(true)))">放弃草稿</button><button class="btn quiet sm" @click="confirmDo('还原上次保存的规则？',()=>void run('回滚规则',()=>desktop('rules-undo',{revision}),true,true))">回滚</button><button class="btn soft sm push" @click="sync">同步到受保护 TUN…</button></div>
+      <p class="meta">回环 <code>{{shortVersion(summary?.revision)}}</code>　受保护 TUN <code>{{shortVersion(summary?.machinePolicy)}}</code>　{{sel<0?'选中一行后可编辑、移除和排序，双击直接编辑':'双击行可编辑'}}</p>
     </div>
     <div v-else-if="tab==='节点'" key="nodes" class="pane">
       <div class="heading"><h2>节点</h2><span class="pill">OMHY · Mariner / BBR</span></div>
@@ -223,7 +223,13 @@ function connection(action:string){void run('更新连接状态',async()=>{await
 .facts code,.facts strong{font-size:12.5px;font-weight:600;overflow-wrap:anywhere}
 .facts .bad{color:var(--danger)}
 .probe{grid-template-columns:repeat(4,minmax(0,1fr))}
-.rules-table{max-height:clamp(140px,40vh,560px)}
+.contents{height:100%}
+.pane.fill{min-height:100%}
+.table-wrap.rules-table{flex:1;min-height:120px;max-height:none}
+.rule-bar{padding-top:10px;border-top:1px solid var(--line)}
+.push{margin-left:auto}
+.seg-pair{display:inline-flex;gap:2px}
+.toolbar{gap:6px}
 .table-wrap{max-height:260px}
 .num{font-variant-numeric:tabular-nums;color:var(--muted)}
 .val{font-family:var(--font-mono);font-size:11.5px}

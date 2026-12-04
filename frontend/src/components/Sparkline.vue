@@ -21,10 +21,12 @@ const peak = computed(() => Math.max(1024, ...props.down, ...props.up))
 const downArea = computed(() => path(props.down, peak.value, true))
 const downLine = computed(() => path(props.down, peak.value, false))
 const upLine = computed(() => path(props.up, peak.value, false))
+const idle = computed(() => !props.down.some(v => v > 0) && !props.up.some(v => v > 0))
 </script>
 
 <template>
-  <svg class="spark" :viewBox="`0 0 ${W} ${H}`" preserveAspectRatio="none" aria-hidden="true">
+  <div v-if="idle" class="spark idle" aria-hidden="true"><span>等待流量</span></div>
+  <svg v-else class="spark" :viewBox="`0 0 ${W} ${H}`" preserveAspectRatio="none" aria-hidden="true">
     <defs>
       <linearGradient :id="`${id}-fill`" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#c17c9c" stop-opacity=".28"/><stop offset="1" stop-color="#c17c9c" stop-opacity="0"/></linearGradient>
     </defs>
@@ -36,6 +38,8 @@ const upLine = computed(() => path(props.up, peak.value, false))
 
 <style scoped>
 .spark { width: 100%; height: 44px; display: block; overflow: visible; }
+.idle { display: grid; place-items: center; border-radius: 8px; border: 1px dashed var(--line-strong); color: var(--faint); font-size: 10.5px; letter-spacing: 0.04em;
+  background: repeating-linear-gradient(90deg, transparent 0 14px, var(--line) 14px 15px); }
 path { transition: d 0.9s linear; }
 .down { fill: none; stroke: #c17c9c; stroke-width: 1.6; vector-effect: non-scaling-stroke; }
 .up { fill: none; stroke: #51a580; stroke-width: 1.4; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }

@@ -423,7 +423,7 @@ onUnmounted(() => {
                   <svg v-if="index === 0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m13 3-9 11h7l-1 7 10-12h-7l1-6Z"/></svg>
                   <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 16a8 8 0 0 1 16 0H4ZM8 16l-2 3m10-3 2 3M12 8v8M5 12h14M20 14h1a2 2 0 0 1 0 4h-1M2 16h2"/></svg>
                 </span>
-                <span class="transport-copy"><strong>{{ t.title }}</strong><small>{{ index === 0 ? '直接连到节点' : '经 Turtleor 中转' }}</small></span>
+                <span class="transport-copy"><strong>{{ t.title }}</strong><small>{{ (connected || connecting) && activeTransport !== t.key ? '断开后可切换' : index === 0 ? '直接连到节点' : '经 Turtleor 中转' }}</small></span>
                 <span class="selection-mark" aria-hidden="true"><svg v-if="activeTransport === t.key && !scanning" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 8 3 3 5-6"/></svg></span>
               </button>
             </div>
@@ -453,7 +453,7 @@ onUnmounted(() => {
           <TransitionGroup name="list-anim">
             <div v-for="l in shownLogs" :key="l.id" class="log-line" :class="l.level"><time>{{ l.time }}</time><span class="log-message"><span v-if="l.level === 'error' || l.level === 'warn'" class="log-level">{{ l.level === 'error' ? '错误' : '提示' }}</span>{{ l.msg }}</span></div>
           </TransitionGroup>
-          <div v-if="!shownLogs.length" class="empty">{{ logs.length ? '没有符合筛选的日志' : '暂无日志，连接后会在这里显示运行情况' }}</div>
+          <div v-if="!shownLogs.length" class="empty">{{ logs.length ? '没有符合筛选的日志' : connected ? '已连接，暂时没有新日志' : connecting ? '正在连接，日志马上就到…' : '暂无日志，连接后会在这里显示运行情况' }}</div>
         </div>
       </section>
       <footer class="dashboard-footer"><span class="hint"><kbd class="kbd">Ctrl</kbd> + <kbd class="kbd">Enter</kbd> 连接/断开</span><button class="btn quiet sm" @click="openTelegram">Telegram ↗</button></footer>
@@ -593,10 +593,26 @@ onUnmounted(() => {
 .dashboard-footer { display: flex; align-items: center; justify-content: space-between; flex: none; margin-top: -6px; color: var(--faint); font-size: 10.5px; }
 .hint { display: inline-flex; align-items: center; gap: 4px; }
 
-@media (max-height: 600px) {
-  .dashboard { gap: 12px; padding-top: 12px; }
-  .hero { padding-top: 16px; }
-  .stats { margin: 14px 0 12px; }
+@media (max-height: 640px) {
+  .dashboard { gap: 10px; padding-top: 8px; padding-bottom: 6px; }
+  .dashboard-header .manage-chip, .dashboard-header .settings-btn { height: 30px; }
+  .hero { padding-top: 12px; }
+  .hero-main { min-height: 0; gap: 14px; }
+  .hero-main :deep(.orb) { transform: scale(0.82); margin: -8px; }
+  .stats { margin: 8px 0 12px; }
+  .stat { padding: 8px 12px; gap: 4px; }
+  .hero-actions { padding: 9px 22px; }
+  .transports, .traffic { padding: 11px 14px; }
+  .transport-list { gap: 6px; margin-top: 8px; }
+  .transport { padding: 7px 10px; }
+  .transport-icon { width: 28px; height: 28px; }
+  .traffic-values { margin-top: 6px; }
+  .traffic-item strong { font-size: 17px; }
+  .traffic .traffic-spark { height: 28px; padding-top: 0; margin-top: 6px; }
+  .transport-copy small { font-size: 10px; }
+  .log-panel { min-height: 96px; }
+  .log-heading { padding-top: 7px; padding-bottom: 6px; }
+  .dashboard-footer { margin-top: -4px; }
 }
 @media (max-width: 800px) {
   .dashboard { padding-left: 16px; padding-right: 16px; }

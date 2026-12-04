@@ -44,8 +44,8 @@ const emit = defineEmits<{ (e: 'close'): void }>()
   align-items: center;
   justify-content: space-between;
   padding: 0 8px 0 14px;
-  background: linear-gradient(100deg, #e2f3e8d9, #f8fcf9d9 45%, #f9eef4cc);
-  border-bottom: 1px solid #ffffffa0;
+  background: var(--titlebar-bg);
+  border-bottom: 1px solid var(--titlebar-border);
   box-shadow: 0 1px 0 #50745e0d;
   backdrop-filter: blur(16px);
   user-select: none;
@@ -65,8 +65,8 @@ const emit = defineEmits<{ (e: 'close'): void }>()
 
 .tb-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .tb-logo { width: 20px; height: 20px; border-radius: 6px; flex: none; box-shadow: 0 1px 3px #24382e1a; }
-.tb-title { flex: none; font-size: 12.5px; font-weight: 700; letter-spacing: 0.14em; color: #3e7155; }
-.tb-sep { color: #b9c7be; font-size: 12px; }
+.tb-title { flex: none; font-size: 12.5px; font-weight: 700; letter-spacing: 0.14em; color: var(--brand-ink); }
+.tb-sep { color: var(--faint); font-size: 12px; }
 .tb-subtitle { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tb-ver {
   flex: none;
@@ -80,7 +80,7 @@ const emit = defineEmits<{ (e: 'close'): void }>()
   letter-spacing: 0.03em;
   border-radius: 999px;
   color: var(--sakura-strong);
-  background: linear-gradient(160deg, #fff6fb, #f4e0ea);
+  background: linear-gradient(160deg, var(--sakura-soft), var(--sakura-soft-2));
   border: 1px solid #d8acc340;
 }
 
@@ -93,7 +93,7 @@ const emit = defineEmits<{ (e: 'close'): void }>()
   display: grid;
   place-items: center;
   cursor: pointer;
-  color: #6c8576;
+  color: var(--muted);
   background: transparent;
   transition: background var(--dur-fast) ease, color var(--dur-fast) ease, transform 0.12s ease;
 }

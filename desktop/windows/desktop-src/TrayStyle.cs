@@ -12,21 +12,55 @@ namespace SgfgDesktop
     // Mint green and sakura pink, matching the Vue GUI (frontend/src/style.css).
     internal static class Palette
     {
-        internal static readonly Color Ink = Color.FromArgb(40, 55, 46);
-        internal static readonly Color Muted = Color.FromArgb(125, 137, 129);
-        internal static readonly Color Faint = Color.FromArgb(176, 186, 180);
-        internal static readonly Color Surface = Color.FromArgb(252, 254, 252);
-        internal static readonly Color Line = Color.FromArgb(222, 236, 227);
-        internal static readonly Color Border = Color.FromArgb(205, 226, 212);
-        internal static readonly Color Brand = Color.FromArgb(58, 157, 114);
-        internal static readonly Color BrandDeep = Color.FromArgb(35, 122, 85);
-        internal static readonly Color BrandSoft = Color.FromArgb(227, 244, 234);
-        internal static readonly Color BrandHover = Color.FromArgb(214, 239, 224);
-        internal static readonly Color Sakura = Color.FromArgb(192, 119, 154);
-        internal static readonly Color SakuraSoft = Color.FromArgb(248, 233, 240);
-        internal static readonly Color Amber = Color.FromArgb(206, 150, 54);
-        internal static readonly Color Danger = Color.FromArgb(200, 82, 108);
-        internal static readonly Color Idle = Color.FromArgb(132, 150, 140);
+        internal static Color Ink, Muted, Faint, Surface, Line, Border, Brand, BrandDeep, BrandSoft, BrandHover,
+            Sakura, SakuraSoft, Amber, AmberSoft, Danger, Idle, IdleSoft;
+        internal static bool Dark { get; private set; }
+
+        // The tray mark keeps one look on light and dark taskbars.
+        internal static readonly Color IconBrand = Color.FromArgb(58, 157, 114);
+        internal static readonly Color IconOn = Color.FromArgb(46, 204, 136);
+        internal static readonly Color IconAmber = Color.FromArgb(206, 150, 54);
+        internal static readonly Color IconDanger = Color.FromArgb(200, 82, 108);
+        internal static readonly Color IconIdle = Color.FromArgb(132, 150, 140);
+
+        static Palette() { Use(false); }
+
+        // Light follows the original SGFG mint/sakura; dark keeps the same hues on a deep green-grey.
+        internal static void Use(bool dark)
+        {
+            Dark = dark;
+            if (!dark)
+            {
+                Ink = Color.FromArgb(40, 55, 46); Muted = Color.FromArgb(125, 137, 129); Faint = Color.FromArgb(176, 186, 180);
+                Surface = Color.FromArgb(252, 254, 252); Line = Color.FromArgb(222, 236, 227); Border = Color.FromArgb(205, 226, 212);
+                Brand = Color.FromArgb(58, 157, 114); BrandDeep = Color.FromArgb(35, 122, 85);
+                BrandSoft = Color.FromArgb(227, 244, 234); BrandHover = Color.FromArgb(214, 239, 224);
+                Sakura = Color.FromArgb(192, 119, 154); SakuraSoft = Color.FromArgb(248, 233, 240);
+                Amber = Color.FromArgb(206, 150, 54); AmberSoft = Color.FromArgb(250, 241, 220);
+                Danger = Color.FromArgb(200, 82, 108); Idle = Color.FromArgb(132, 150, 140); IdleSoft = Color.FromArgb(240, 244, 241);
+            }
+            else
+            {
+                Ink = Color.FromArgb(227, 236, 230); Muted = Color.FromArgb(150, 166, 157); Faint = Color.FromArgb(98, 112, 104);
+                Surface = Color.FromArgb(32, 39, 35); Line = Color.FromArgb(50, 60, 54); Border = Color.FromArgb(62, 76, 68);
+                Brand = Color.FromArgb(96, 196, 150); BrandDeep = Color.FromArgb(160, 230, 196);
+                BrandSoft = Color.FromArgb(36, 62, 49); BrandHover = Color.FromArgb(44, 76, 60);
+                Sakura = Color.FromArgb(222, 150, 186); SakuraSoft = Color.FromArgb(66, 40, 52);
+                Amber = Color.FromArgb(230, 176, 82); AmberSoft = Color.FromArgb(62, 50, 28);
+                Danger = Color.FromArgb(226, 112, 138); Idle = Color.FromArgb(140, 158, 148); IdleSoft = Color.FromArgb(42, 50, 46);
+            }
+        }
+
+        // Taskbar and tray menus follow the system theme, not the app theme.
+        internal static bool SystemDark()
+        {
+            try
+            {
+                object v = Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "SystemUsesLightTheme", 1);
+                return v is int && (int)v == 0;
+            }
+            catch (Exception) { return false; }
+        }
     }
 
     internal enum Glyph { None, Window, Manage, Plug, Shield, Stop, Lifebuoy, Nodes, Gear, Info, Exit, Dot }
@@ -35,6 +69,16 @@ namespace SgfgDesktop
     {
         [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr icon);
         [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+        internal static float Scale()
+        {
+            try
+            {
+                using (var g = Graphics.FromHwnd(IntPtr.Zero))
+                    return Math.Max(1f, g.DpiX / 96f);
+            }
+            catch (Exception) { return 1f; }
+        }
 
         internal static GraphicsPath Round(RectangleF r, float radius)
         {
@@ -56,6 +100,8 @@ namespace SgfgDesktop
             {
                 int pref = 3; // DWMWCP_ROUNDSMALL
                 DwmSetWindowAttribute(c.Handle, 33, ref pref, sizeof(int));
+                int dark = Palette.Dark ? 1 : 0; // DWMWA_USE_IMMERSIVE_DARK_MODE, dark border and shadow
+                DwmSetWindowAttribute(c.Handle, 20, ref dark, sizeof(int));
             }
             catch (DllNotFoundException) { }
             catch (EntryPointNotFoundException) { }
@@ -69,9 +115,8 @@ namespace SgfgDesktop
         // The tray mark: a rounded hexagonal turtle shell with plate lines.
         // badge: status colour in the lower right; sweep: -1 for none, otherwise
         // the start angle of a rotating arc drawn round the badge (busy frames).
-        internal static Icon TrayIcon(Color shell, Color badge, bool hasBadge, int sweep)
+        internal static Icon TrayIcon(Color shell, Color badge, bool hasBadge, int sweep, int size)
         {
-            int size = Math.Max(16, SystemInformation.SmallIconSize.Width);
             using (var b = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
             using (var g = Graphics.FromImage(b))
             {
@@ -294,7 +339,7 @@ namespace SgfgDesktop
             var c = new RectangleF(r.X + (r.Width - d) / 2f + 0.5f, r.Y + (r.Height - d) / 2f + 0.5f, d - 1, d - 1);
             using (var b = new SolidBrush(e.Item.Enabled ? Palette.Brand : Palette.Faint))
                 g.FillEllipse(b, c);
-            using (var p = new Pen(Color.White, Math.Max(1.4f, d / 9f)))
+            using (var p = new Pen(Palette.Dark ? Palette.Surface : Color.White, Math.Max(1.4f, d / 9f)))
             {
                 p.StartCap = p.EndCap = LineCap.Round;
                 p.LineJoin = LineJoin.Round;

@@ -72,7 +72,7 @@ function toggle() {
   width: 40px;
   height: 23px;
   border-radius: 999px;
-  background: #d7e4dc;
+  background: var(--track-off);
   position: relative;
   transition: background 0.28s ease, box-shadow 0.28s ease;
   box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.08);

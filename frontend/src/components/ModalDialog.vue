@@ -50,7 +50,7 @@ async function copyAll() {
   z-index: 900;
   display: grid;
   place-items: center;
-  background: #17352440;
+  background: var(--overlay);
   backdrop-filter: blur(4px);
 }
 .modal-card {
@@ -58,9 +58,9 @@ async function copyAll() {
   max-width: calc(100vw - 40px);
   max-height: calc(100vh - 80px);
   overflow: auto;
-  background: #fffffff5;
+  background: var(--dialog-bg);
   border-radius: var(--radius-lg);
-  border: 1px solid #ffffff;
+  border: 1px solid var(--dialog-border);
   box-shadow: var(--shadow-lg);
   padding: 20px 22px 16px;
 }

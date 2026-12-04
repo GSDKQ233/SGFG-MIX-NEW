@@ -25,6 +25,7 @@ namespace SgfgDesktop
 {
     internal static class Desktop
     {
+        [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
         internal static readonly string Home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"SGFG\Desktop");
         internal static readonly string Exe = Path.Combine(Home, "SGFG-Desktop.exe");
         internal static readonly string UserData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"SGFG\sing-box-omhy-1.4");
@@ -312,6 +313,8 @@ namespace SgfgDesktop
                     }
                     try
                     {
+                        // Draw the tray icon and menu at the real system DPI instead of letting Windows stretch a 96 DPI bitmap.
+                        try { SetProcessDPIAware(); } catch (EntryPointNotFoundException) { }
                         Application.EnableVisualStyles();
                         Application.SetCompatibleTextRenderingDefault(false);
                         using (var context = new Tray(args.Contains("--logon"), op == "gui"))
@@ -352,7 +355,12 @@ namespace SgfgDesktop
         readonly Dictionary<string, Icon> icons = new Dictionary<string, Icon>();
         readonly List<Icon> busyFrames = new List<Icon>();
         readonly Dictionary<string, Bitmap> dots = new Dictionary<string, Bitmap>();
-        readonly List<Bitmap> glyphs = new List<Bitmap>();
+        readonly Dictionary<ToolStripMenuItem, Glyph> glyphs = new Dictionary<ToolStripMenuItem, Glyph>();
+        readonly List<Bitmap> art = new List<Bitmap>();
+        Snapshot last;
+        bool polling, pollAgain;
+        int artSize;
+        bool artDark;
         readonly Font menuFont, headFont;
         bool busy, logonPending; int attempts, frame; string selected = "B", look = "";
         [StructLayout(LayoutKind.Sequential)]
@@ -381,12 +389,12 @@ namespace SgfgDesktop
             menu.Font = menuFont;
             menu.ShowImageMargin = true;
             menu.ShowCheckMargin = false;
-            menu.Padding = new Padding(2, 5, 2, 5);
+            menu.Padding = Scaled(2, 5, 2, 5);
             menu.DropShadowEnabled = true;
 
             headline = Item(menu.Items, "正在读取状态", null, Glyph.None);
             headline.Font = headFont;
-            headline.Padding = new Padding(2, 7, 8, 7);
+            headline.Padding = Scaled(2, 7, 8, 7);
             renderer.Headers.Add(headline);
             headline.Click += delegate { ShowMain(); };
             menu.Items.Add(new ToolStripSeparator());
@@ -421,7 +429,7 @@ namespace SgfgDesktop
             picker = Item(menu.Items, "切换节点", null, Glyph.Nodes);
             picker.DropDown.Renderer = renderer;
             picker.DropDown.Font = menuFont;
-            picker.DropDown.Padding = new Padding(2, 5, 2, 5);
+            picker.DropDown.Padding = Scaled(2, 5, 2, 5);
             ((ToolStripDropDownMenu)picker.DropDown).ShowImageMargin = false;
             ((ToolStripDropDownMenu)picker.DropDown).ShowCheckMargin = true;
             SetNodes(Desktop.Value("KnownNodes","A,B,C").Split(','));
@@ -436,7 +444,7 @@ namespace SgfgDesktop
             settings = Item(menu.Items, "登录行为", null, Glyph.Gear);
             settings.DropDown.Renderer = renderer;
             settings.DropDown.Font = menuFont;
-            settings.DropDown.Padding = new Padding(2, 5, 2, 5);
+            settings.DropDown.Padding = Scaled(2, 5, 2, 5);
             ((ToolStripDropDownMenu)settings.DropDown).ShowImageMargin = false;
             ((ToolStripDropDownMenu)settings.DropDown).ShowCheckMargin = true;
             autoLogin = Item(settings.DropDownItems, "登录时显示托盘", delegate
@@ -470,20 +478,13 @@ namespace SgfgDesktop
                 ExitThread();
             }, Glyph.Exit);
 
-            icons["idle"] = Art.TrayIcon(Palette.Idle, Palette.Idle, false, -1);
-            icons["on"] = Art.TrayIcon(Palette.Brand, Color.FromArgb(46, 204, 136), true, -1);
-            icons["locked"] = Art.TrayIcon(Palette.Danger, Palette.Danger, true, -1);
-            icons["pending"] = Art.TrayIcon(Palette.Brand, Palette.Amber, true, -1);
-            for (int i = 0; i < 8; i++)
-                busyFrames.Add(Art.TrayIcon(Palette.Brand, Palette.Amber, true, i * 45));
-            int dot = Math.Max(16, SystemInformation.SmallIconSize.Width);
-            dots["idle"] = Art.Draw(Glyph.Dot, Palette.Idle, dot);
-            dots["on"] = Art.Draw(Glyph.Dot, Palette.Brand, dot);
-            dots["locked"] = Art.Draw(Glyph.Dot, Palette.Danger, dot);
-            dots["pending"] = Art.Draw(Glyph.Dot, Palette.Amber, dot);
-            headline.Image = dots["idle"];
+            Palette.Use(Palette.SystemDark());
+            BuildArt();
+            SystemEvents.UserPreferenceChanged += OnSystemChange;
+            SystemEvents.DisplaySettingsChanged += OnSystemChange;
 
             icon.Icon = icons["idle"];
+            look = "idle";
             icon.Text = "SGFG";
             icon.ContextMenuStrip = menu;
             icon.Visible = true;
@@ -565,13 +566,13 @@ namespace SgfgDesktop
         ToolStripMenuItem Item(ToolStripItemCollection group, string label, Action click, Glyph glyph)
         {
             var x = new ToolStripMenuItem(label);
-            x.Padding = new Padding(2, 5, 8, 5);
+            x.Padding = Scaled(2, 5, 8, 5);
             if (glyph != Glyph.None)
             {
-                var image = Art.Draw(glyph, Palette.Brand, Math.Max(16, SystemInformation.SmallIconSize.Width));
-                glyphs.Add(image);
-                x.Image = image;
+                glyphs[x] = glyph;
                 x.ImageScaling = ToolStripItemImageScaling.None;
+                if (artSize > 0)
+                    x.Image = Glyphed(glyph);
             }
             if (click != null)
                 x.Click += delegate
@@ -622,10 +623,105 @@ namespace SgfgDesktop
             if (rc != 0)
                 throw new InvalidOperationException("操作未完成。请查看状态。");
         }
+        // Second tooltip line while connected: how long, and where traffic went.
+        static string Detail(Dictionary<string, object> state)
+        {
+            var parts = new List<string>();
+            double since;
+            if (Double.TryParse(Desktop.S(state, "since"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out since) && since > 0)
+            {
+                var span = DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(since);
+                if (span.TotalSeconds >= 0)
+                    parts.Add(span.TotalHours >= 1 ? "已连接 " + (int)span.TotalHours + " 小时 " + span.Minutes + " 分" : "已连接 " + Math.Max(1, (int)span.TotalMinutes) + " 分钟");
+            }
+            object raw;
+            var flows = state.TryGetValue("flows", out raw) ? raw as Dictionary<string, object> : null;
+            if (flows != null)
+            {
+                long proxy = 0, direct = 0;
+                foreach (var kv in flows)
+                {
+                    long n;
+                    if (!Int64.TryParse(Convert.ToString(kv.Value), out n)) continue;
+                    if (kv.Key.StartsWith("omhy_")) proxy += n; else direct += n;
+                }
+                if (proxy + direct > 0)
+                    parts.Add("代理 " + Count(proxy) + " · 直连 " + Count(direct));
+            }
+            return parts.Count == 0 ? "" : "\n" + String.Join(" · ", parts);
+        }
+        static string Count(long n) { return n >= 10000 ? (n / 1000) + "k" : n.ToString(); }
+        static Padding Scaled(int l, int t, int r, int b)
+        {
+            float k = Art.Scale();
+            return new Padding((int)Math.Round(l * k), (int)Math.Round(t * k), (int)Math.Round(r * k), (int)Math.Round(b * k));
+        }
+        Bitmap Glyphed(Glyph g)
+        {
+            var b = Art.Draw(g, Palette.Brand, artSize);
+            art.Add(b);
+            return b;
+        }
+        // Icons and glyphs are drawn for the current DPI and theme, and redrawn when either changes.
+        void BuildArt()
+        {
+            int size = Math.Max(16, SystemInformation.SmallIconSize.Width);
+            bool dark = Palette.Dark;
+            if (size == artSize && dark == artDark && icons.Count > 0) return;
+            bool iconsChanged = size != artSize || icons.Count == 0;
+            artSize = size; artDark = dark;
+            var oldIcons = new List<Icon>();
+            if (iconsChanged)
+            {
+                oldIcons.AddRange(icons.Values); oldIcons.AddRange(busyFrames);
+                icons.Clear(); busyFrames.Clear();
+                icons["idle"] = Art.TrayIcon(Palette.IconIdle, Palette.IconIdle, false, -1, size);
+                icons["on"] = Art.TrayIcon(Palette.IconBrand, Palette.IconOn, true, -1, size);
+                icons["locked"] = Art.TrayIcon(Palette.IconDanger, Palette.IconDanger, true, -1, size);
+                for (int i = 0; i < 8; i++)
+                    busyFrames.Add(Art.TrayIcon(Palette.IconBrand, Palette.IconAmber, true, i * 45, size));
+            }
+            var oldArt = new List<Bitmap>(art);
+            art.Clear();
+            dots["idle"] = Glyphed(Glyph.Dot, Palette.Idle);
+            dots["on"] = Glyphed(Glyph.Dot, Palette.Brand);
+            dots["locked"] = Glyphed(Glyph.Dot, Palette.Danger);
+            dots["pending"] = Glyphed(Glyph.Dot, Palette.Amber);
+            foreach (var kv in glyphs)
+                kv.Key.Image = Glyphed(kv.Value);
+            if (look != "")
+            {
+                headline.Image = dots[look];
+                if (look == "pending") icon.Icon = busyFrames[frame % busyFrames.Count];
+                else icon.Icon = icons[look];
+            }
+            else headline.Image = dots["idle"];
+            foreach (var b in oldArt) b.Dispose();
+            foreach (var i in oldIcons) i.Dispose();
+        }
+        Bitmap Glyphed(Glyph g, Color c)
+        {
+            var b = Art.Draw(g, c, artSize);
+            art.Add(b);
+            return b;
+        }
+        void OnSystemChange(object sender, EventArgs e)
+        {
+            try
+            {
+                events.BeginInvoke((Action)delegate
+                {
+                    Palette.Use(Palette.SystemDark());
+                    BuildArt();
+                    menu.Invalidate(true);
+                });
+            }
+            catch (InvalidOperationException) { }
+        }
         void Show(string state)
         {
             headline.Image = dots[state];
-            renderer.HeaderTint = state == "locked" ? Palette.SakuraSoft : state == "pending" ? Color.FromArgb(250, 241, 220) : state == "on" ? Palette.BrandSoft : Color.FromArgb(240, 244, 241);
+            renderer.HeaderTint = state == "locked" ? Palette.SakuraSoft : state == "pending" ? Palette.AmberSoft : state == "on" ? Palette.BrandSoft : Palette.IdleSoft;
             if (state == "pending")
             {
                 if (!spinner.Enabled) { frame = 0; icon.Icon = busyFrames[0]; spinner.Start(); }
@@ -637,11 +733,62 @@ namespace SgfgDesktop
             }
             look = state;
         }
+        // Reading the guard service can block for seconds (pipe connect 2.2 s, reply 6.5 s),
+        // so it runs off the UI thread; the menu always paints from the latest snapshot.
+        sealed class Snapshot
+        {
+            internal string Guard, AutoConnect, NextNode, KnownNodes;
+            internal Dictionary<string, object> State;
+            internal bool Active, AtLogon;
+            internal static Snapshot Read()
+            {
+                var x = new Snapshot();
+                x.Guard = Desktop.Guard();
+                x.State = Desktop.State(x.Guard);
+                x.Active = Desktop.UserSession();
+                x.AtLogon = Desktop.AtLogon();
+                x.AutoConnect = Desktop.Value("AutoConnect", "1");
+                x.NextNode = Desktop.Value("NextNode", "B");
+                x.KnownNodes = Desktop.Value("KnownNodes", "A,B,C");
+                return x;
+            }
+        }
         void Refresh()
         {
-            string guard = Desktop.Guard();
-            var state = Desktop.State(guard);
-            bool active = Desktop.UserSession();
+            if (last != null)
+                Apply(last);
+            Poll();
+        }
+        void Poll()
+        {
+            if (polling) { pollAgain = true; return; }
+            polling = true;
+            Task.Factory.StartNew(delegate
+            {
+                Snapshot snap = null;
+                try { snap = Snapshot.Read(); }
+                catch (Exception) { }
+                try
+                {
+                    events.BeginInvoke((Action)delegate
+                    {
+                        polling = false;
+                        if (snap != null)
+                        {
+                            last = snap;
+                            Apply(snap);
+                        }
+                        if (pollAgain) { pollAgain = false; Poll(); }
+                    });
+                }
+                catch (InvalidOperationException) { }
+            });
+        }
+        void Apply(Snapshot snap)
+        {
+            string guard = snap.Guard;
+            var state = snap.State;
+            bool active = snap.Active;
             bool blocked = guard == "LOCKED";
             bool available = guard == "IDLE";
             string phase = Desktop.S(state, "phase");
@@ -651,20 +798,22 @@ namespace SgfgDesktop
                 text = "正在切换至节点 " + Desktop.S(state, "switch_target");
             headline.Text = text;
             var tip = "SGFG · " + text;
+            if (active && !blocked && phase == "running" && !busy)
+                tip = "SGFG · " + text + Detail(state);
             icon.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
             Show(blocked ? "locked" : busy || phase == "switching" || (active && phase != "running") ? "pending" : active ? "on" : "idle");
             local.Enabled = !busy && !active && available;
             tun.Enabled = local.Enabled;
             stop.Enabled = !busy && active;
             recover.Enabled = !busy && (blocked || guard == "OFFLINE" || guard == "UNAVAILABLE");
-            autoLogin.Checked = Desktop.AtLogon();
-            autoConnect.Checked = Desktop.Value("AutoConnect", "1") == "1";
-            string preference = Desktop.Value("NextNode", "B");
+            autoLogin.Checked = snap.AtLogon;
+            autoConnect.Checked = snap.AutoConnect == "1";
+            string preference = snap.NextNode;
             selected = nodes.ContainsKey(preference) ? preference : nodes.Keys.FirstOrDefault() ?? "B";
             string current = active ? Desktop.S(state, "node") : selected;
             if(active && phase=="running" && !String.IsNullOrEmpty(current) && Desktop.Value("LastNode","")!=current)
                 Desktop.Save("LastNode",current);
-            var known=Desktop.Value("KnownNodes","A,B,C").Split(',');
+            var known=snap.KnownNodes.Split(',');
             if(!nodes.Keys.SequenceEqual(known)) {
                 try {SetNodes(known);}catch(ArgumentException) { }
             }
@@ -690,10 +839,10 @@ namespace SgfgDesktop
                 Desktop.Save("TrayPid", Process.GetCurrentProcess().Id);
                 ack.Set();
             }
-            if (logonPending && !busy)
+            if (logonPending && !busy && last != null)
             {
-                string g = Desktop.Guard();
-                if (Desktop.UserSession() || g == "LOCKED" || ++attempts > 45)
+                string g = last.Guard;
+                if (last.Active || g == "LOCKED" || ++attempts > 45)
                     logonPending = false;
                 else if (g == "IDLE")
                 {
@@ -708,7 +857,7 @@ namespace SgfgDesktop
                 }
             }
             if (!busy)
-                Refresh();
+                Poll();
             if(!geoBusy && DateTime.UtcNow>=nextGeo) {
                 geoBusy=true; nextGeo=DateTime.UtcNow.AddMinutes(5);
                 Task.Factory.StartNew(delegate {
@@ -773,9 +922,9 @@ namespace SgfgDesktop
                     kv.Value.Dispose();
                 foreach (var f in busyFrames)
                     f.Dispose();
-                foreach (var kv in dots)
-                    kv.Value.Dispose();
-                foreach (var b in glyphs)
+                SystemEvents.UserPreferenceChanged -= OnSystemChange;
+                SystemEvents.DisplaySettingsChanged -= OnSystemChange;
+                foreach (var b in art)
                     b.Dispose();
                 menuFont.Dispose();
                 headFont.Dispose();

@@ -40,12 +40,12 @@ import { dismissToast, toasts } from '../toast'
   min-width: 170px;
   max-width: min(360px, calc(100vw - 32px));
   padding: 10px 14px 10px 10px;
-  border: 1px solid #ffffff;
+  border: 1px solid var(--dialog-border);
   border-radius: 13px;
   font-size: 12px;
   text-align: left;
   color: var(--ink);
-  background: #ffffffeb;
+  background: var(--dialog-bg);
   backdrop-filter: blur(16px);
   box-shadow: 0 10px 30px #1f3a2a1a, 0 2px 6px #1f3a2a0d;
   pointer-events: auto;

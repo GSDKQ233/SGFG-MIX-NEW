@@ -10,10 +10,17 @@ import ModalDialog from '../components/ModalDialog.vue'
 import TunPanel from '../components/TunPanel.vue'
 import TitleBar from '../components/TitleBar.vue'
 import SegTabs from '../components/SegTabs.vue'
+import { setTheme, themeChoice, type ThemeChoice } from '../theme'
 import { openManagement } from '../desktopBridge'
 
 const connected = ref(false)
 const section = ref('general')
+const themeItems = [
+  { key: 'system', label: '跟随系统' },
+  { key: 'light', label: '浅色' },
+  { key: 'dark', label: '深色' },
+]
+const theme = computed({ get: () => themeChoice.value, set: (v: string) => setTheme(v as ThemeChoice) })
 const sections = [
   { key: 'general', label: '常规' },
   { key: 'tun', label: 'TUN 分流' },
@@ -276,6 +283,7 @@ onMounted(async () => {
         <div class="port-setting"><label for="local-port"><strong>监听端口</strong><small>留空使用 7788，占用时自动顺延</small></label><CandyInput id="local-port" v-model="customPort" placeholder="7788" inputmode="numeric" :disabled="!ready || saving || connected" @blur="onPortCommit" @keyup.enter="onPortCommit" /></div>
         <div class="address-preview"><span class="tag">{{ optSocks5 ? 'SOCKS5' : 'HTTP' }}</span><code>{{ optAllowLan ? '0.0.0.0' : '127.0.0.1' }}:{{ connected ? localPort : displayPort }}</code></div>
         <Transition name="fade"><div v-if="unsaved && !saving" class="action-row"><button class="btn sm" :disabled="!ready || connected" @click="onPortCommit">保存设置</button><button class="btn quiet sm" @click="discardDraft">撤销修改</button></div></Transition>
+        <div class="appearance"><span><strong>外观</strong><small>主界面与设置窗口同步，立即生效</small></span><SegTabs v-model="theme" class="theme-seg" :items="themeItems" label="外观" /></div>
       </section>
 
       <TunPanel v-else-if="section === 'tun'" key="tun" class="card panel" />
@@ -351,8 +359,8 @@ onMounted(async () => {
 .save-state.dirty i { background: #d9a441; }
 .save-state.busy i { background: #d9a441; animation: pulse-amber 1.1s ease-in-out infinite; }
 .panel :deep(.toggle-row) { min-height: 49px; border-radius: 0; padding: 12px 0; }
-.panel :deep(.toggle-row + .toggle-row) { border-top: 1px solid #293c300a; }
-.port-setting { display: grid; grid-template-columns: 1fr 100px; gap: 16px; align-items: center; border-top: 1px solid #e4efe7; margin-top: 8px; padding-top: 16px; }
+.panel :deep(.toggle-row + .toggle-row) { border-top: 1px solid var(--line); }
+.port-setting { display: grid; grid-template-columns: 1fr 100px; gap: 16px; align-items: center; border-top: 1px solid var(--line); margin-top: 8px; padding-top: 16px; }
 .port-setting label { display: flex; flex-direction: column; gap: 4px; }
 .port-setting strong { font-size: 13px; font-weight: 400; }
 .port-setting small { font-size: 10px; color: var(--muted); }
@@ -362,11 +370,16 @@ onMounted(async () => {
 .panel > .field-label { display: block; font-size: 12px; margin-top: 14px; }
 .relay-row .field-label { gap: 8px; }
 .action-row { display: flex; align-items: center; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
-.process-details { padding-top: 12px; border-top: 1px solid #e4efe7; }
+.process-details { padding-top: 12px; border-top: 1px solid var(--line); }
 .process-details summary { cursor: pointer; font-size: 11px; }
 .process-details p { margin-top: 8px; font-weight: 400; }
 .settings-footer { margin-top: auto; padding: 0 2px; display: flex; justify-content: space-between; gap: 10px; color: var(--muted); font-size: 10px; flex: none; }
-.relay-info { display: flex; align-items: center; justify-content: space-between; padding: 16px 0 0; border-top: 1px solid #293c300a; margin-top: 22px; font-size: 11px; color: var(--muted); }
+.appearance { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.appearance > span { display: flex; flex-direction: column; gap: 4px; }
+.appearance strong { font-size: 13px; font-weight: 400; }
+.appearance small { font-size: 10px; color: var(--muted); }
+.theme-seg { flex: none; }
+.relay-info { display: flex; align-items: center; justify-content: space-between; padding: 16px 0 0; border-top: 1px solid var(--line); margin-top: 22px; font-size: 11px; color: var(--muted); }
 
 .process-input { display: block; min-height: 114px; margin: 8px 0; }
 

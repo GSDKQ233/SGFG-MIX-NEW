@@ -485,6 +485,7 @@ def supervise(label, tun):
                         try:
                             with socket.create_connection(("127.0.0.1", BACK), timeout=0.5):
                                 state["phase"] = "running"
+                                state.setdefault("since", time.time())
                                 if pending_id:
                                     state["switch_result"] = {"id": pending_id, "node": selected, "ok": True}
                                     state.pop("switch_target", None)

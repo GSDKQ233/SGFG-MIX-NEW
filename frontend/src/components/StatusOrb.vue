@@ -25,10 +25,10 @@ defineProps<{ state: 'idle' | 'busy' | 'on' | 'error'; pink?: boolean }>()
 <style scoped>
 .orb { position: relative; width: 84px; height: 84px; flex: none; display: grid; place-items: center; }
 .ring { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); overflow: visible; }
-.track { fill: none; stroke: #2b453512; stroke-width: 5; }
+.track { fill: none; stroke: var(--line-strong); stroke-width: 5; }
 .arc {
   fill: none;
-  stroke: #b9c6be;
+  stroke: var(--idle-dot);
   stroke-width: 5;
   stroke-linecap: round;
   stroke-dasharray: 100 100;
@@ -41,7 +41,7 @@ defineProps<{ state: 'idle' | 'busy' | 'on' | 'error'; pink?: boolean }>()
   height: 62px;
   border-radius: 50%;
   object-fit: cover;
-  border: 3px solid #fff;
+  border: 3px solid var(--surface-solid);
   box-shadow: 0 4px 14px #24382e1c;
   filter: grayscale(0.55) opacity(0.85);
   transition: filter 0.5s ease, transform 0.5s var(--ease-spring);
@@ -53,8 +53,8 @@ defineProps<{ state: 'idle' | 'busy' | 'on' | 'error'; pink?: boolean }>()
   width: 16px;
   height: 16px;
   border-radius: 50%;
-  border: 3px solid #fff;
-  background: #b9c6be;
+  border: 3px solid var(--surface-solid);
+  background: var(--idle-dot);
   transition: background 0.4s ease, transform 0.4s var(--ease-spring);
 }
 .ripple-ring { position: absolute; inset: 4px; border-radius: 50%; border: 2px solid var(--brand); opacity: 0; pointer-events: none; }

@@ -266,7 +266,7 @@ onMounted(async () => {
       <header class="options-header">
         <div>
           <h1>偏好设置</h1>
-          <p class="sub">{{ connected ? '已连接 · 断开后才能修改代理设置' : '修改会自动保存' }}</p>
+          <p class="sub">{{ connected && section === 'general' ? '已连接 · 断开后才能修改代理设置' : section === 'general' ? '修改会自动保存' : section === 'tun' ? '规则改完需校验并保存' : '改完点「保存」后生效' }}</p>
         </div>
         <button type="button" class="btn plain sm" @click="openManagement().catch(e=>showToast('error',String(e)))">
           <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2.5 4.5h11M2.5 11.5h11"/><circle cx="6" cy="4.5" r="1.8" fill="currentColor" stroke="none"/><circle cx="10.5" cy="11.5" r="1.8" fill="currentColor" stroke="none"/></svg>

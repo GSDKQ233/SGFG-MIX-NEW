@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { Window } from '@wailsio/runtime'
 import { api, onLog, onOptions, onScan, onState } from '../bridge'
 import { showToast } from '../toast'
@@ -92,6 +92,25 @@ async function refreshTraffic() {
 const optSocks5 = ref(false)
 const optAllowLan = ref(false)
 const optCustomPort = ref(0)
+const optSysProxy = ref(false)
+const connectedAt = ref(0)
+const nowTick = ref(Date.now())
+let clockTimer: number | undefined
+watch(connected, on => {
+  window.clearInterval(clockTimer)
+  connectedAt.value = on ? Date.now() : 0
+  if (on) { nowTick.value = Date.now(); clockTimer = window.setInterval(() => { nowTick.value = Date.now() }, 1000) }
+})
+const uptime = computed(() => {
+  const t = Math.max(0, Math.floor((nowTick.value - connectedAt.value) / 1000))
+  const h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, sec = t % 60
+  return (h ? `${h}:` : '') + `${String(m).padStart(h ? 2 : 1, '0')}:${String(sec).padStart(2, '0')}`
+})
+const heroChips = computed(() => [
+  { key: 'sys', on: optSysProxy.value, text: optSysProxy.value ? '系统代理' : '系统代理关' },
+  { key: 'lan', on: optAllowLan.value, text: optAllowLan.value ? '局域网共享' : '仅本机' },
+  ...(processProxyActive.value ? [{ key: 'proc', on: true, text: '进程代理' }] : []),
+])
 const processProxyActive = ref(false)
 const tunActive = ref(false)
 const endpoint = computed(() => `${optAllowLan.value ? '0.0.0.0' : '127.0.0.1'}:${connected.value ? localPort.value : optCustomPort.value || 7788}`)
@@ -297,6 +316,7 @@ onMounted(async () => {
     optSocks5.value = o.useSocks5
     optAllowLan.value = o.allowLan
     optCustomPort.value = o.localPort
+    optSysProxy.value = !!o.sysProxy
   })
   onState((s) => {
     void refreshTraffic()
@@ -325,6 +345,7 @@ onMounted(async () => {
     optSocks5.value = o.useSocks5
     optAllowLan.value = o.allowLan
     optCustomPort.value = o.localPort
+    optSysProxy.value = !!o.sysProxy
   } catch {}
   try {
     const s = await api.status()
@@ -347,6 +368,7 @@ onUnmounted(() => {
   window.clearTimeout(copiedTimer)
   if (pingTimer !== undefined) window.clearInterval(pingTimer)
   if (trafficTimer !== undefined) window.clearInterval(trafficTimer)
+  window.clearInterval(clockTimer)
   trafficRequest++
 })
 </script>
@@ -380,6 +402,10 @@ onUnmounted(() => {
                 <Transition name="slide" mode="out-in"><span :key="statusText">{{ statusText }}</span></Transition>
               </h2>
               <p class="hero-sub">{{ subline }}</p>
+              <div class="hero-chips">
+                <span v-if="connected" class="hero-chip time" title="本次连接时长"><svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="8" cy="8" r="6"/><path d="M8 5v3l2 1.5"/></svg>{{ uptime }}</span>
+                <span v-for="c in heroChips" :key="c.key" class="hero-chip" :class="{ on: c.on }">{{ c.text }}</span>
+              </div>
             </div>
           </div>
 
@@ -499,6 +525,11 @@ onUnmounted(() => {
 .hero-main { flex: 1; display: flex; align-items: center; gap: 18px; min-height: 96px; }
 .hero-copy { min-width: 0; }
 .hero-copy h2 { position: relative; font-size: 24px; font-weight: 650; letter-spacing: -0.03em; line-height: 1.35; min-height: 32px; }
+.hero-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.hero-chip { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 9px; border-radius: 999px; font-size: 10.5px; color: var(--muted); background: var(--surface-2); border: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+.hero-chip.on { color: var(--brand-ink); background: var(--brand-soft); border-color: transparent; }
+.hero-chip.time { color: var(--ink-2); font-family: var(--font-mono); }
+.hero.pink .hero-chip.on { color: var(--sakura-strong); background: var(--sakura-soft); }
 .hero-sub { margin-top: 4px; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .stats { display: grid; grid-template-columns: 1.2fr 1fr 1fr; gap: 10px; margin: 12px 0 18px; }
@@ -544,7 +575,8 @@ onUnmounted(() => {
 .transport:active:not(:disabled) { transform: scale(0.985); }
 .transport.selected { border-color: color-mix(in srgb, var(--accent) 45%, transparent); background: var(--accent-soft); }
 .transport:disabled { cursor: default; }
-.transport:disabled:not(.selected) { opacity: 0.55; }
+.transport:disabled:not(.selected) { opacity: 0.62; filter: saturate(0.6); }
+:global([data-theme='dark']) .transport:disabled:not(.selected) { opacity: 0.78; }
 .transport.searching::after {
   content: ''; position: absolute; inset: 0; pointer-events: none;
   background: linear-gradient(100deg, transparent 30%, var(--glass) 50%, transparent 70%); background-size: 220% 100%;

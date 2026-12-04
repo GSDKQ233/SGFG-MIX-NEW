@@ -245,7 +245,7 @@ function celebrate() {
 }
 
 async function toggleConnect() {
-  if (connecting.value) return
+  if (connecting.value || scanning.value) return
   if (!connected.value) {
     if (!activeTransport.value) {
       showToast('error', '先选一种传输方式')

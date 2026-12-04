@@ -17,44 +17,55 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
+const (
+	desktopHomePage       = "/"
+	desktopManagementPage = "/manage"
+)
+
 // DesktopService connects the embedded Vue pages to the same installed desktop as the tray.
 type DesktopService struct {
-	mu      sync.Mutex
-	app     *application.App
-	window  *application.WebviewWindow
-	pending bool
+	mu          sync.Mutex
+	window      *application.WebviewWindow
+	pendingPage string
 }
 
-func (s *DesktopService) attach(app *application.App, w *application.WebviewWindow) {
+func (s *DesktopService) attach(w *application.WebviewWindow) {
 	s.mu.Lock()
-	s.app, s.window = app, w
-	pending := s.pending
-	s.pending = false
+	s.window = w
+	hasPending := s.pendingPage != ""
 	s.mu.Unlock()
-	if pending {
-		s.OpenManagement()
+	if hasPending {
+		s.focus("")
 	}
 }
 
-func (s *DesktopService) focus(manage bool) {
+func (s *DesktopService) focus(page string) {
 	s.mu.Lock()
-	w, app := s.window, s.app
-	if w == nil {
-		s.pending = s.pending || manage
+	if page != "" {
+		s.pendingPage = page
 	}
+	w := s.window
 	s.mu.Unlock()
 	if w == nil {
 		return
 	}
-	w.UnMinimise()
-	w.Show()
-	w.Focus()
-	if manage {
-		app.Event.Emit("sgfg:open-management")
-	}
+
+	application.InvokeAsync(func() {
+		s.mu.Lock()
+		page := s.pendingPage
+		s.pendingPage = ""
+		s.mu.Unlock()
+		if page != "" {
+			// Same-document navigation keeps the mounted Vue views and their drafts.
+			w.ExecJS(fmt.Sprintf("window.location.hash = %q", page))
+		}
+		w.UnMinimise()
+		w.Show()
+		w.Focus()
+	})
 }
 
-func (s *DesktopService) OpenManagement() { s.focus(true) }
+func (s *DesktopService) OpenManagement() { s.focus(desktopManagementPage) }
 
 var allowedManagement = map[string]bool{
 	"summary": true, "nodes": true, "rules-save": true, "rules-undo": true,
@@ -132,13 +143,16 @@ func (s *DesktopService) Dispatch(action string, payload string) (string, error)
 	return "{}", nil
 }
 
-func wantsManagement(args []string) bool {
+func requestedDesktopPage(args []string) string {
 	for _, v := range args {
-		if v == "--manage" {
-			return true
+		switch v {
+		case "--home":
+			return desktopHomePage
+		case "--manage":
+			return desktopManagementPage
 		}
 	}
-	return false
+	return ""
 }
 func ensureDesktopTray() {
 	home, err := desktopHome()

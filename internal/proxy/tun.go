@@ -147,7 +147,7 @@ func (m *Manager) StartTUN(cfg TUNRequest) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.state != StateIdle || m.tunQuarantine || m.probes != 0 {
+	if m.state != StateIdle || m.tunQuarantine || m.selecting || m.pings != 0 {
 		return errors.New("请先断开现有连接，或解除上次留下的隔离")
 	}
 	ptxt, e := m.savedPolicyLocked()
@@ -238,7 +238,7 @@ func (m *Manager) watchTUN(f *filterhelper.Client) {
 	m.closeProxyLocked()
 	m.state = StateIdle
 	m.traffic.Freeze()
-	m.log("error", "TUN 意外中断，网络仍在隔离中。请在偏好设置里恢复网络。")
+	m.log("error", "TUN 控制连接中断，系统隔离状态尚未核实。请在偏好设置中恢复。")
 	m.emitState()
 }
 func (m *Manager) stopTUNLocked() error {
@@ -262,7 +262,7 @@ func (m *Manager) RecoverTUN(consent bool) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.state != StateIdle || m.probes != 0 {
+	if m.state != StateIdle || m.selecting || m.pings != 0 {
 		return errors.New("请先断开连接，再解除隔离")
 	}
 	if e := filterhelper.RecoverTUN(); e != nil {

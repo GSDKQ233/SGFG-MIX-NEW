@@ -16,6 +16,7 @@ let off: (() => void) | undefined
 onMounted(() => {
   if (isOptions) return
   window.addEventListener('hashchange', navigate)
+  navigate()
   off = Events.On('sgfg:open-management', () => {window.location.hash='/manage'})
 })
 onUnmounted(() => { window.removeEventListener('hashchange', navigate); off?.() })

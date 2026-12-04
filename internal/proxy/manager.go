@@ -21,6 +21,8 @@ const (
 	StateConnected
 )
 
+var errSelectingTransport = errors.New("正在探测节点，请等探测完成")
+
 type StatusInfo struct {
 	State        string `json:"state"`
 	Transport    string `json:"transport"`
@@ -84,7 +86,8 @@ type Manager struct {
 	tun                       *filterhelper.Client
 	tunHealth                 *tunHealth
 	tunQuarantine             bool
-	probes                    int
+	selecting                 bool
+	pings                     int
 	memPolicy, previousPolicy string
 	memFloor                  core.OMHYSecurityPolicy
 	emit                      func(name string, data ...any)
@@ -167,12 +170,20 @@ func (m *Manager) SelectTransport(transport string) SelectResult {
 		m.mu.Unlock()
 		return SelectResult{Err: "TUN 运行或隔离期间不能探测节点"}
 	}
-	m.probes++
-	defer func() { m.mu.Lock(); m.probes--; m.mu.Unlock() }()
 	if m.state != StateIdle {
 		m.mu.Unlock()
 		return SelectResult{Err: "断开后才能切换传输方式"}
 	}
+	if m.selecting {
+		m.mu.Unlock()
+		return SelectResult{Err: errSelectingTransport.Error()}
+	}
+	m.selecting = true
+	defer func() {
+		m.mu.Lock()
+		m.selecting = false
+		m.mu.Unlock()
+	}()
 	prev := ""
 	if m.sel != nil {
 		prev = m.sel.Node.Name
@@ -274,8 +285,8 @@ func (m *Manager) PingSelected() PingResult {
 		m.mu.Unlock()
 		return PingResult{Err: "TUN 运行或隔离期间不能 ping 节点"}
 	}
-	m.probes++
-	defer func() { m.mu.Lock(); m.probes--; m.mu.Unlock() }()
+	m.pings++
+	defer func() { m.mu.Lock(); m.pings--; m.mu.Unlock() }()
 	sel := m.sel
 	m.mu.Unlock()
 	if sel == nil {
@@ -303,6 +314,9 @@ func (m *Manager) Connect() error {
 	}
 	if m.state != StateIdle {
 		return errors.New("already connected")
+	}
+	if m.selecting {
+		return errSelectingTransport
 	}
 	if m.sel == nil {
 		return errors.New("请先选择传输方式")

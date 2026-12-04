@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/wailsapp/wails/v3/pkg/events"
 
 	"sgfg-ng/internal/proxy"
 )
@@ -29,7 +30,7 @@ func main() {
 		SingleInstance: &application.SingleInstanceOptions{
 			UniqueID: "115c0ac9-98a0-4909-8fbc-d8b4384410ce",
 			OnSecondInstanceLaunch: func(data application.SecondInstanceData) {
-				desktop.focus(wantsManagement(data.Args))
+				desktop.focus(requestedDesktopPage(data.Args))
 			},
 		},
 		Services: []application.Service{
@@ -51,8 +52,8 @@ func main() {
 	svc.attachApp(app)
 
 	route := "/"
-	if wantsManagement(os.Args) {
-		route = "/#/manage"
+	if page := requestedDesktopPage(os.Args); page != "" {
+		route += "#" + page
 	}
 	mainWindow := app.Window.NewWithOptions(application.WebviewWindowOptions{
 		URL:              route,
@@ -64,7 +65,9 @@ func main() {
 		Frameless:        true,
 		BackgroundColour: application.NewRGB(0xe8, 0xfa, 0xec),
 	})
-	desktop.attach(app, mainWindow)
+	mainWindow.OnWindowEvent(events.Common.WindowRuntimeReady, func(*application.WindowEvent) {
+		desktop.attach(mainWindow)
+	})
 	ensureDesktopTray()
 
 	if err := app.Run(); err != nil {

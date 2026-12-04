@@ -1,6 +1,9 @@
 package proxy
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func TestProcessProxyOptions(t *testing.T) {
 	m := NewManager()
@@ -39,4 +42,24 @@ func TestNormalProxyDoesNotRequireSDK(t *testing.T) {
 		t.Fatalf("normal options changed: %+v", o)
 	}
 	m.Shutdown() // No DLL is loaded by construction/options/shutdown.
+}
+
+func TestConnectionWaitsForTransportSelection(t *testing.T) {
+	m := NewManager()
+	m.selecting = true
+	if err := m.Connect(); !errors.Is(err, errSelectingTransport) {
+		t.Fatalf("connect during selection: %v", err)
+	}
+	if result := m.SelectTransport("omhy-direct"); result.Err != errSelectingTransport.Error() {
+		t.Fatalf("concurrent selection: %+v", result)
+	}
+
+	m.selecting = false
+	m.pings = 1
+	if result := m.SelectTransport("invalid"); result.Err == "" || m.selecting {
+		t.Fatalf("failed selection left the manager busy: %+v", result)
+	}
+	if err := m.Connect(); err == nil || errors.Is(err, errSelectingTransport) {
+		t.Fatalf("background latency check should allow normal connection validation: %v", err)
+	}
 }

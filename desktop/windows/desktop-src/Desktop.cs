@@ -348,6 +348,7 @@ namespace SgfgDesktop
         readonly ToolStripMenuItem picker;
         DateTime nextGeo = DateTime.UtcNow.AddSeconds(12);
         DateTime lastOpen = DateTime.MinValue;
+        string lastOpenArgument;
         bool geoBusy;
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
         readonly System.Windows.Forms.Timer spinner = new System.Windows.Forms.Timer();
@@ -545,9 +546,10 @@ namespace SgfgDesktop
         }
         void Launch(string argument)
         {
-            // Ignore the second click of a double click; the GUI is single-instance anyway.
-            if ((DateTime.UtcNow - lastOpen).TotalMilliseconds < 700) return;
-            lastOpen = DateTime.UtcNow;
+            var now = DateTime.UtcNow;
+            if (argument == lastOpenArgument && (now - lastOpen).TotalMilliseconds < 700) return;
+            lastOpen = now;
+            lastOpenArgument = argument;
             string original=Path.Combine(Path.GetDirectoryName(Desktop.Home),@"SGFG-NG\sgfg-ng.exe");
             string exe=File.Exists(original) ? original : Path.Combine(Desktop.Home,"SGFG-Vue.exe");
             try {
@@ -557,7 +559,7 @@ namespace SgfgDesktop
             }
         }
         void ShowManager() { Launch("--manage"); }
-        void ShowMain() { Launch(""); }
+        void ShowMain() { Launch("--home"); }
         internal void ConnectionAction(string action)
         {
             var item=action=="connect"?local:action=="tun"?tun:action=="recover"?recover:stop;
@@ -643,7 +645,11 @@ namespace SgfgDesktop
                 {
                     long n;
                     if (!Int64.TryParse(Convert.ToString(kv.Value), out n)) continue;
-                    if (kv.Key.StartsWith("omhy_")) proxy += n; else direct += n;
+                    // node-physical carries the tunnel itself. Only count application outbounds.
+                    if (kv.Key.StartsWith("omhy_", StringComparison.Ordinal))
+                        proxy += n;
+                    else if (kv.Key.StartsWith("direct_", StringComparison.Ordinal))
+                        direct += n;
                 }
                 if (proxy + direct > 0)
                     parts.Add("代理 " + Count(proxy) + " · 直连 " + Count(direct));

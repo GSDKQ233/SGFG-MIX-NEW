@@ -36,7 +36,7 @@ function recover(){void go(async()=>{if(!confirmRecovery.value)throw Error('请�
   <span class="pill" :class="state.active?'ok':state.lab?'warn':''"><i class="status-dot" :class="{on:state.active}"></i>{{state.active?'TUN 已启动':state.lab?'测试功能 · 默认关闭':'只编辑规则 · 不接管网络'}}</span>
   <span v-if="dirty" class="pill warn">草稿未保存</span>
 </div>
-<p v-if="state.recoverySuggested" class="callout bad" role="alert">上次 TUN 操作待恢复，系统隔离状态尚未核实。可在「节点与运行」中清理 SGFG 的隔离规则。</p>
+<p v-if="state.recoverySuggested" class="callout bad" role="alert">上次 TUN 没有正常结束，SGFG 的隔离规则可能还在。如果上不了网，可在「节点与运行」里解除隔离。</p>
 <SegTabs v-model="step" class="tun-tabs" :items="tabs" label="TUN 分区" />
 <Transition name="slide" mode="out-in">
 <div v-if="step==='policy'" key="policy" class="tun-body">
@@ -57,7 +57,7 @@ function recover(){void go(async()=>{if(!confirmRecovery.value)throw Error('请�
 <div class="facts"><div><small>TUN</small><strong>{{state.active?'已启动':'未启动'}}</strong></div><div><small>上游</small><strong>{{state.upstream}}</strong></div><div><small>TCP</small><strong>{{state.tcp}}</strong></div><div><small>UDP</small><strong>{{state.udp}}</strong></div></div>
 <label class="check-row consent" :class="{off:!state.lab}"><input v-model="consent" type="checkbox" :disabled="!state.lab">我在测试机上操作</label><p class="note consent-note">TUN 运行时退出 SGFG，系统可能保留隔离规则。退出前请先点「停止并恢复网络」。</p>
 <div class="actions"><button class="btn" :disabled="!state.lab||busy||state.active||!consent||dirty" @click="start"><span v-if="busy" class="spin" aria-hidden="true"></span>启动 TUN</button><button class="btn danger" :disabled="!state.active||busy" @click="stop">停止并恢复网络</button></div>
-<details class="fold"><summary>异常退出后恢复网络</summary><div class="fold-body"><label class="check-row"><input v-model="confirmRecovery" type="checkbox">我确认解除隔离，解除后直连流量不再受保护</label><div class="actions"><button class="btn danger sm" :disabled="!confirmRecovery||busy||state.active" @click="recover">解除 SGFG 隔离</button></div></div></details></div>
+<details class="fold"><summary>解除上次留下的隔离</summary><div class="fold-body"><label class="check-row"><input v-model="confirmRecovery" type="checkbox">我确认解除隔离，解除后直连流量不再受保护</label><div class="actions"><button class="btn danger sm" :disabled="!confirmRecovery||busy||state.active" @click="recover">解除隔离</button></div></div></details></div>
 </Transition>
 <Transition name="fade"><p v-if="message" class="callout" :class="{bad:warning}" :role="warning?'alert':'status'">{{message}}</p></Transition></section></template>
 <style scoped>

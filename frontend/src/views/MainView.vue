@@ -439,7 +439,7 @@ onUnmounted(() => {
               </button>
             </div>
             <CandyButton ref="connectBtn" class="connect-btn" size="lg" :variant="connected ? 'danger' : 'primary'" :loading="connecting"
-              :disabled="(!activeTransport && !connected) || scanning" :title="activeTransport || connected ? 'Ctrl+Enter' : '先选一种传输方式'"
+              :disabled="(!activeTransport && !connected) || scanning" :title="scanning ? '正在探测节点，探测完成后可连接' : activeTransport || connected ? 'Ctrl+Enter' : '先选一种传输方式'"
               :aria-label="connecting ? statusText : connected ? '断开连接' : '建立连接'" @click="toggleConnect">
               <svg v-if="!connecting" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3v9M6.3 5.8a8 8 0 1 0 11.4 0"/></svg>
               {{ connecting ? (connected ? '正在断开…' : '正在连接…') : connected ? '断开连接' : '建立连接' }}

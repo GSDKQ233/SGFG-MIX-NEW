@@ -23,7 +23,7 @@ func Start(port int, names []string, log func(string, string), options sockfilte
 }
 func StartTUN(profile tunpolicy.Profile, port int, secret, endpoint string) (*Client, error) {
 	if !tunpolicy.LabEnabled {
-		return nil, fmt.Errorf("未启用隔离验收构建；不会更改网络")
+		return nil, fmt.Errorf("这个版本不能启动 TUN，网络没有改动")
 	}
 	return launch(message{Type: "tun-start", Policy: &profile, Port: port, Secret: secret, Endpoint: endpoint}, nil)
 }
@@ -52,7 +52,7 @@ func launch(request message, log func(string, string)) (*Client, error) {
 		}
 	}
 	if fi, err := os.Stat(helper); err != nil || fi.IsDir() {
-		return nil, fmt.Errorf("缺少驱动 helper，请保留主程序同目录的 %s", helperName)
+		return nil, fmt.Errorf("缺少驱动助手，请保留主程序同目录的 %s", helperName)
 	}
 	var nonce [32]byte
 	if _, err := rand.Read(nonce[:]); err != nil {

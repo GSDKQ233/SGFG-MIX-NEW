@@ -45,7 +45,7 @@ func encryptPassword(password string, key []byte) (string, error) {
 }
 
 func decryptPassword(envelope string, key []byte) (string, error) {
-	failure := errors.New("SS 中继密码无法解密（本机/账户不匹配或配置已损坏），请修复或移走设置文件后重新启动")
+	failure := errors.New("读不出 SS 中继密码，可能是换了电脑或用户，也可能是设置文件损坏。移走设置文件后重新打开应用即可。")
 	if !strings.HasPrefix(envelope, passwordEnvelope) {
 		return "", failure
 	}

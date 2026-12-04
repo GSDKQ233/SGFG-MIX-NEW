@@ -66,7 +66,7 @@ func acceptPipe(h, child windows.Handle) error {
 	if waitErr != nil {
 		return fmt.Errorf("WaitForMultipleObjects: %w", waitErr)
 	}
-	return fmt.Errorf("驱动 helper 未连接（退出或连接超时）")
+	return fmt.Errorf("驱动助手未连接（退出或连接超时）")
 }
 
 func dialPipe(name string) (*os.File, error) {

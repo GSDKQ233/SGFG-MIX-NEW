@@ -57,7 +57,7 @@ func readPolicyPath(path string) (tunpolicy.Profile, error) {
 		return tunpolicy.Profile{}, e
 	}
 	if !s.Mode().IsRegular() || s.Size() > tunpolicy.MaxPolicyBytes {
-		return tunpolicy.Profile{}, errors.New("本地策略文件无效")
+		return tunpolicy.Profile{}, errors.New("本地规则文件损坏，无法读取")
 	}
 	b, e := os.ReadFile(path)
 	if e != nil {
@@ -126,7 +126,7 @@ func (m *Manager) RestoreTUNPolicy() (string, error) {
 	path := m.policyPath()
 	if path == "" {
 		if m.previousPolicy == "" {
-			return "", errors.New("没有上一份有效规则")
+			return "", errors.New("没有可以回滚的上一版规则")
 		}
 		m.memPolicy, m.previousPolicy = m.previousPolicy, ""
 		return m.memPolicy, nil
@@ -140,15 +140,15 @@ func (m *Manager) RestoreTUNPolicy() (string, error) {
 }
 func (m *Manager) StartTUN(cfg TUNRequest) error {
 	if !tunpolicy.LabEnabled {
-		return errors.New("此构建只提供规则编辑/预演；未开启 Windows 隔离验收运行开关")
+		return errors.New("这个版本只能编辑和预演规则，不能启动 TUN")
 	}
 	if !cfg.Consent {
-		return errors.New("请先确认测试期间会限制整机联网")
+		return errors.New("请先勾选「我在测试机上操作」")
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.state != StateIdle || m.tunQuarantine || m.probes != 0 {
-		return errors.New("请先结束旧连接、节点探测或处理上次残留的隔离")
+		return errors.New("请先断开现有连接，或解除上次留下的隔离")
 	}
 	ptxt, e := m.savedPolicyLocked()
 	if e != nil {
@@ -159,18 +159,18 @@ func (m *Manager) StartTUN(cfg TUNRequest) error {
 		return e
 	}
 	if p.HasProcess() {
-		return errors.New("进程路径规则可预演，暂不开放实际接管")
+		return errors.New("进程路径规则目前只能预演，还不能实际生效")
 	}
 	on, e := sysproxy.IsOn()
 	if e != nil {
 		return e
 	}
 	if on {
-		return errors.New("已有启用的系统代理；不会覆盖它，请先在其所有者处停用")
+		return errors.New("系统代理已被其他程序开启，请先在那个程序里关掉")
 	}
 	ep, e := netip.ParseAddrPort(cfg.Endpoint)
 	if e != nil {
-		return errors.New("请提供明确的 IP:端口（IPv6 请用方括号）")
+		return errors.New("请填写 IP:端口，IPv6 地址要加方括号")
 	}
 	secret := make([]byte, 32)
 	if _, e := rand.Read(secret); e != nil {
@@ -198,12 +198,12 @@ func (m *Manager) StartTUN(cfg TUNRequest) error {
 	// Authentication/flows are lazy. The verified helper arms the guard before the engine can request transport.
 	inst, e := core.StartTUNOMHY(sel, ep, key, traffic, health.log)
 	if e != nil {
-		return fmt.Errorf("专用本机通道初始化失败：%w", e)
+		return fmt.Errorf("本机通道启动失败：%w", e)
 	}
 	a, e := netip.ParseAddrPort(inst.Addr())
 	if e != nil || !a.Addr().IsLoopback() {
 		inst.Close()
-		return errors.New("本机专用通道未绑定回环")
+		return errors.New("本机通道没有绑定到本机地址")
 	}
 	if e := m.setTUNMarker(true); e != nil {
 		inst.Close()
@@ -213,7 +213,7 @@ func (m *Manager) StartTUN(cfg TUNRequest) error {
 	if e != nil {
 		inst.Close()
 		m.tunQuarantine = true
-		return fmt.Errorf("TUN 未启动；不要切换旧模式，如有残留请显式恢复：%w", e)
+		return fmt.Errorf("TUN 没有启动成功：%w。如果网络断了，请在偏好设置里恢复网络", e)
 	}
 	m.tun = f
 	m.tunHealth = health
@@ -238,7 +238,7 @@ func (m *Manager) watchTUN(f *filterhelper.Client) {
 	m.closeProxyLocked()
 	m.state = StateIdle
 	m.traffic.Freeze()
-	m.log("error", "TUN 控制中断；未切回直连。请检查后显式执行恢复。")
+	m.log("error", "TUN 意外中断，网络仍在隔离中。请在偏好设置里恢复网络。")
 	m.emitState()
 }
 func (m *Manager) stopTUNLocked() error {
@@ -258,12 +258,12 @@ func (m *Manager) stopTUNLocked() error {
 }
 func (m *Manager) RecoverTUN(consent bool) error {
 	if !consent {
-		return errors.New("显式恢复会解除 SGFG 自己的隔离")
+		return errors.New("请先勾选确认，再解除隔离")
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.state != StateIdle || m.probes != 0 {
-		return errors.New("当前存在连接或探测，不能解除隔离")
+		return errors.New("请先断开连接，再解除隔离")
 	}
 	if e := filterhelper.RecoverTUN(); e != nil {
 		return e
@@ -286,7 +286,7 @@ func (h *tunHealth) log(level, msg string) {
 }
 func (h *tunHealth) current() string {
 	if h.authenticated.Load() {
-		return "本次会话曾完成上游认证（不代表当前可达）"
+		return "本次连接中节点认证成功过"
 	}
-	return "等待首个实际代理流量；尚无握手凭证"
+	return "等待第一条代理流量"
 }

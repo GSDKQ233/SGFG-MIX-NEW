@@ -70,7 +70,7 @@ func StartTUNOMHY(sel Selection, endpoint netip.AddrPort, secret string, traffic
 					factory.Close()
 					inst.client.Close()
 					if log != nil && ctx.Err() == nil {
-						log("error", "原物理上行接口已失效；TUN 不会回退到其他接口，请断开后重新连接")
+						log("error", "原来的网卡已经断开，请断开 TUN 后重新连接")
 					}
 					return
 				}
@@ -117,7 +117,7 @@ type tunPeerPacketConn struct {
 
 func (c *tunPeerPacketConn) WriteTo(b []byte, a net.Addr) (int, error) {
 	if !sameTUNPeer(a, c.peer) {
-		return 0, errors.New("TUN 拒绝变更上游地址或端口")
+		return 0, errors.New("TUN 运行中不能更换节点地址或端口")
 	}
 	return c.PacketConn.WriteTo(b, a)
 }

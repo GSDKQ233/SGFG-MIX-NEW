@@ -13,5 +13,5 @@ func StartTUN(tunpolicy.Profile, int, string, string) (*Client, error) {
 }
 func RecoverTUN() error { return errors.New("TUN 仅支持 Windows x64") }
 func Start(int, []string, func(string, string), sockfilter.Options) (*Client, error) {
-	return nil, errors.New("进程代理 helper 当前仅支持 Windows x64")
+	return nil, errors.New("进程代理驱动助手当前仅支持 Windows x64")
 }

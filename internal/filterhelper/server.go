@@ -103,7 +103,7 @@ func serveMode(conn connection, parentPID uint32, start startFilter, tun tunOp) 
 			}
 			return errors.Join(err, w.send(response))
 		default:
-			return errors.New("helper 只接受心跳和停止请求")
+			return errors.New("驱动助手只接受心跳和停止请求")
 		}
 	}
 }

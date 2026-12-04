@@ -9,10 +9,18 @@ import CandyInput from '../components/CandyInput.vue'
 import ModalDialog from '../components/ModalDialog.vue'
 import TunPanel from '../components/TunPanel.vue'
 import TitleBar from '../components/TitleBar.vue'
+import SegTabs from '../components/SegTabs.vue'
+import { setTheme, themeChoice, type ThemeChoice } from '../theme'
 import { openManagement } from '../desktopBridge'
 
 const connected = ref(false)
 const section = ref('general')
+const themeItems = [
+  { key: 'system', label: '跟随系统' },
+  { key: 'light', label: '浅色' },
+  { key: 'dark', label: '深色' },
+]
+const theme = computed({ get: () => themeChoice.value, set: (v: string) => setTheme(v as ThemeChoice) })
 const sections = [
   { key: 'general', label: '常规' },
   { key: 'tun', label: 'TUN 分流' },
@@ -20,6 +28,7 @@ const sections = [
   { key: 'relay', label: '局域网中继' },
 ]
 const localPort = ref(7788)
+const tabItems = computed(() => sections.map(item => ({ ...item, dot: item.key === 'relay' ? relayUnsaved.value : item.key !== 'tun' && unsaved.value })))
 
 const optSysProxy = ref(true)
 const optAllowLan = ref(false)
@@ -254,40 +263,48 @@ onMounted(async () => {
   <div class="win">
     <TitleBar title="SGFG" subtitle="偏好设置" @close="closeWindow" />
     <div class="opt-body">
-      <header class="options-header"><h1>偏好设置</h1></header>
-      <nav class="settings-nav" aria-label="设置分区">
-        <button type="button" @click="openManagement().catch(e=>showToast('error',String(e)))">桌面管理</button>
-        <button v-for="item in sections" :key="item.key" :class="{ active: section === item.key }" :aria-pressed="section === item.key" @click="section = item.key">{{ item.label }}<i v-if="(item.key === 'relay' && relayUnsaved) || (item.key !== 'relay' && unsaved)" class="draft-dot" aria-label="有未保存的修改"></i></button>
-      </nav>
+      <header class="options-header">
+        <div>
+          <h1>偏好设置</h1>
+          <p class="sub">{{ connected && section === 'general' ? '已连接 · 断开后才能修改代理设置' : section === 'general' ? '修改会自动保存' : section === 'tun' ? '规则改完需校验并保存' : '改完点「保存」后生效' }}</p>
+        </div>
+        <button type="button" class="btn plain sm" @click="openManagement().catch(e=>showToast('error',String(e)))">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2.5 4.5h11M2.5 11.5h11"/><circle cx="6" cy="4.5" r="1.8" fill="currentColor" stroke="none"/><circle cx="10.5" cy="11.5" r="1.8" fill="currentColor" stroke="none"/></svg>
+          桌面管理
+        </button>
+      </header>
+      <SegTabs v-model="section" class="settings-nav" :items="tabItems" label="设置分区" />
 
-      <section v-show="section === 'general'" class="card panel" aria-label="常规代理">
-        <CandyToggle v-model="optSysProxy" label="系统代理" :disabled="!ready || saving || connected || optProcessProxy" @change="onSysProxyChange" />
-        <CandyToggle v-model="optAllowLan" label="允许局域网连入" :disabled="!ready || saving || connected" @change="save" />
-        <CandyToggle v-model="optSocks5" label="使用 SOCKS5" :disabled="!ready || saving || connected || optProcessProxy" @change="onSocks5Change" />
-        <div class="port-setting"><label for="local-port"><strong>监听端口</strong></label><CandyInput id="local-port" v-model="customPort" placeholder="7788" title="留空使用 7788，占用时自动顺延" inputmode="numeric" :disabled="!ready || saving || connected" @blur="onPortCommit" @keyup.enter="onPortCommit" /></div>
-        <div class="address-preview"><span>{{ optSocks5 ? 'SOCKS5' : 'HTTP' }}</span><code>{{ optAllowLan ? '0.0.0.0' : '127.0.0.1' }}:{{ connected ? localPort : displayPort }}</code></div>
-        <div v-if="unsaved && !saving" class="action-row"><button class="save-processes" :disabled="!ready || connected" @click="onPortCommit">保存设置</button><button class="save-processes secondary" @click="discardDraft">撤销修改</button></div>
+      <Transition name="slide" mode="out-in">
+      <section v-if="section === 'general'" key="general" class="card panel" aria-label="常规代理">
+        <CandyToggle v-model="optSysProxy" label="系统代理" description="连接后自动设置 Windows 系统代理" :disabled="!ready || saving || connected || optProcessProxy" @change="onSysProxyChange" />
+        <CandyToggle v-model="optAllowLan" label="允许局域网连入" description="监听 0.0.0.0，局域网设备可直接使用" :disabled="!ready || saving || connected" @change="save" />
+        <CandyToggle v-model="optSocks5" label="使用 SOCKS5" description="与系统代理互斥" :disabled="!ready || saving || connected || optProcessProxy" @change="onSocks5Change" />
+        <div class="port-setting"><label for="local-port"><strong>监听端口</strong><small>留空使用 7788，占用时自动顺延</small></label><CandyInput id="local-port" v-model="customPort" placeholder="7788" inputmode="numeric" :disabled="!ready || saving || connected" @blur="onPortCommit" @keyup.enter="onPortCommit" /></div>
+        <div class="address-preview"><span class="tag">{{ optSocks5 ? 'SOCKS5' : 'HTTP' }}</span><code>{{ optAllowLan ? '0.0.0.0' : '127.0.0.1' }}:{{ connected ? localPort : displayPort }}</code></div>
+        <Transition name="fade"><div v-if="unsaved && !saving" class="action-row"><button class="btn sm" :disabled="!ready || connected" @click="onPortCommit">保存设置</button><button class="btn quiet sm" @click="discardDraft">撤销修改</button></div></Transition>
+        <div class="appearance"><span><strong>外观</strong><small>主界面与设置窗口同步，立即生效</small></span><SegTabs v-model="theme" class="theme-seg" :items="themeItems" label="外观" /></div>
       </section>
 
-      <TunPanel v-if="section === 'tun'" class="card panel" />
-      <section v-show="section === 'process'" class="card panel" aria-label="进程代理">
-        <CandyToggle v-model="optProcessProxy" label="启用进程代理" :disabled="!ready || saving || connected" @change="onProcessProxyChange" />
-        <label class="field-label" for="process-names">进程文件名</label>
-        <textarea id="process-names" v-model="processNames" class="process-input"
+      <TunPanel v-else-if="section === 'tun'" key="tun" class="card panel" />
+      <section v-else-if="section === 'process'" key="process" class="card panel" aria-label="进程代理">
+        <CandyToggle v-model="optProcessProxy" label="启用进程代理" description="只让列表中的应用走代理，其余直连" :disabled="!ready || saving || connected" @change="onProcessProxyChange" />
+        <label class="field-label" for="process-names">进程文件名 · 每行一个</label>
+        <textarea id="process-names" v-model="processNames" class="field mono process-input"
           placeholder="chrome.exe&#10;firefox.exe" :disabled="!ready || connected" spellcheck="false" />
-        <div class="action-row"><button class="save-processes" :disabled="!ready || saving || connected" @click="save">{{ saving ? '保存中…' : '保存' }}</button><button v-if="unsaved && !saving" class="save-processes secondary" @click="discardDraft">撤销</button></div>
+        <div class="action-row"><button class="btn sm" :disabled="!ready || saving || connected" @click="save"><span v-if="saving" class="spin" aria-hidden="true"></span>{{ saving ? '保存中…' : '保存' }}</button><button v-if="unsaved && !saving" class="btn quiet sm" @click="discardDraft">撤销</button></div>
         <details class="hint process-details">
           <summary>进程代理说明</summary>
-          <p>列表中的应用走代理，其他应用直连；进程名不区分大小写。断开后自动卸载驱动。</p>
-          <p>仅连接进程代理时为驱动助手请求管理员授权；主界面无需提权。同名进程均适用，其他名称的子进程需单独添加。</p>
-          <p>DNS（UDP/TCP 53）通过节点使用 1.1.1.1（TCP）；系统 DNS 服务与加密 DNS 不改写。</p>
-          <p>omhy-direct 与 omhy-turtleor 均使用 COPA 和 Blink，支持 TCP 与 UDP 转发。</p>
-          <p>随附驱动为评估版，存在连接数量限制。断开或退出后不再限制应用直连。</p>
+          <p>只有列表里的应用走代理，其他应用照常直连。进程名不分大小写，同名进程都算；应用启动的其他名称的子进程要单独加进来。</p>
+          <p>连接时会弹出一次管理员授权，用来加载驱动，断开后驱动自动卸载。</p>
+          <p>这些应用自己发出的 DNS 查询会经节点交给 1.1.1.1。多数应用通过 Windows 的 DNS 服务查询，这部分以及加密 DNS 不受影响。</p>
+          <p>随附的驱动是评估版，同时连接数有上限。</p>
+          <p>这不是断网保护：断开或程序崩溃后，这些应用会直接联网。</p>
         </details>
       </section>
 
-      <section v-show="section === 'relay'" class="card panel" aria-label="局域网中继">
-        <CandyToggle v-model="relayOn" label="开启 SS 中继" :title="connected ? '' : '连接后可开启'" :disabled="!ready || !connected || relaySaving || relayBusy" @change="onRelayChange" />
+      <section v-else key="relay" class="card panel" aria-label="局域网中继">
+        <CandyToggle v-model="relayOn" label="开启 SS 中继" :description="connected ? '让局域网设备经本机连接' : '建立连接后才可开启'" :disabled="!ready || !connected || relaySaving || relayBusy" @change="onRelayChange" />
         <div class="relay-row">
           <label class="field-label">端口<CandyInput v-model="relayPort" placeholder="8388" inputmode="numeric" :disabled="!ready || relayOn || relayBusy" @blur="saveRelay" @keyup.enter="saveRelay" /></label>
           <label class="field-label">连接密码<CandyInput v-model="relayPassword" placeholder="输入或生成密码" :disabled="!ready || relayOn || relayBusy" @blur="saveRelay" @keyup.enter="saveRelay" /></label>
@@ -295,10 +312,14 @@ onMounted(async () => {
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="4" /><circle cx="8.5" cy="8.5" r="1.3" fill="currentColor" stroke="none"/><circle cx="15.5" cy="15.5" r="1.3" fill="currentColor" stroke="none"/><circle cx="15.5" cy="8.5" r="1.3" fill="currentColor" stroke="none"/><circle cx="8.5" cy="15.5" r="1.3" fill="currentColor" stroke="none"/></svg>
           </button>
         </div>
-        <div class="action-row"><button class="save-processes" :disabled="!ready || relayOn || relayBusy || relaySaving" @click="saveRelay">{{ relaySaving ? '保存中…' : '保存' }}</button><button v-if="relayUnsaved && !relaySaving && !relayOn" class="save-processes secondary" @click="discardRelay">撤销</button></div>
-        <div class="relay-info"><span>加密方式</span><span>AES-128-GCM</span></div>
+        <div class="action-row"><button class="btn sm" :disabled="!ready || relayOn || relayBusy || relaySaving" @click="saveRelay">{{ relaySaving ? '保存中…' : '保存' }}</button><button v-if="relayUnsaved && !relaySaving && !relayOn" class="btn quiet sm" @click="discardRelay">撤销</button></div>
+        <div class="relay-info"><span>加密方式</span><span class="tag">AES-128-GCM</span></div>
       </section>
-      <footer class="settings-footer"><span role="status">{{ !ready ? '加载中…' : saving || relaySaving ? '保存中…' : unsaved || relayUnsaved ? '未保存' : '已保存' }}</span><span v-if="connected">断开后可修改</span></footer>
+      </Transition>
+      <footer class="settings-footer">
+        <span role="status" class="save-state" :class="{ busy: !ready || saving || relaySaving, dirty: unsaved || relayUnsaved }"><i aria-hidden="true"></i>{{ !ready ? '加载中…' : saving || relaySaving ? '保存中…' : unsaved || relayUnsaved ? '有未保存的修改' : '已保存' }}</span>
+        <span v-if="connected">断开后可修改</span>
+      </footer>
     </div>
 
     <ModalDialog :open="modal.open" :title="modal.title" :lines="modal.lines" :danger="modal.danger" @close="modal.open = false" />
@@ -313,10 +334,11 @@ onMounted(async () => {
 }
 
 .opt-body {
+  position: relative;
   flex: 1;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
   min-height: 0;
   overflow-y: auto;
   padding: 22px 22px 14px;
@@ -327,62 +349,39 @@ onMounted(async () => {
   flex: none;
 }
 
-.options-header { display: flex; align-items: center; justify-content: space-between; flex: none; }
-.options-header h1 { font-size: 21px; font-weight: 550; letter-spacing: -.03em; }
-.settings-nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; padding: 4px; border: 1px solid #293c3008; border-radius: 11px; background: #e6ede7; flex: none; }
-.settings-nav button { display: flex; align-items: center; justify-content: center; gap: 7px; padding: 10px 5px; background: transparent; border: 0; border-radius: 10px; color: var(--muted); font-size: 12px; cursor: pointer; transition: background .2s, box-shadow .2s; }
-.settings-nav button.active { color: var(--ink); font-weight: 500; background: #fff; box-shadow: 0 1px 4px #293c3012; }
-.settings-nav button:hover:not(.active) { background: #ffffff55; }
-.draft-dot { width: 4px; height: 4px; border-radius: 50%; background: #d39c42; }
+.options-header { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; flex: none; }
+.options-header h1 { font-size: 20px; font-weight: 650; letter-spacing: -.02em; }
+.options-header .sub { margin-top: 3px; font-size: 11.5px; color: var(--muted); }
+.settings-nav { display: grid; flex: none; }
+.tag { padding: 2px 7px; border-radius: 6px; font-size: 10px; font-weight: 600; color: var(--brand-ink); background: var(--brand-soft); }
+.save-state { display: inline-flex; align-items: center; gap: 6px; }
+.save-state i { width: 6px; height: 6px; border-radius: 50%; background: var(--green-500); transition: background .3s ease; }
+.save-state.dirty i { background: #d9a441; }
+.save-state.busy i { background: #d9a441; animation: pulse-amber 1.1s ease-in-out infinite; }
 .panel :deep(.toggle-row) { min-height: 49px; border-radius: 0; padding: 12px 0; }
-.panel :deep(.toggle-row + .toggle-row) { border-top: 1px solid #293c300a; }
-.port-setting { display: grid; grid-template-columns: 1fr 100px; gap: 16px; align-items: center; border-top: 1px solid #e4efe7; margin-top: 8px; padding-top: 16px; }
-.port-setting label { display: flex; flex-direction: column; gap: 5px; }
+.panel :deep(.toggle-row + .toggle-row) { border-top: 1px solid var(--line); }
+.port-setting { display: grid; grid-template-columns: 1fr 100px; gap: 16px; align-items: center; border-top: 1px solid var(--line); margin-top: 8px; padding-top: 16px; }
+.port-setting label { display: flex; flex-direction: column; gap: 4px; }
 .port-setting strong { font-size: 13px; font-weight: 400; }
+.port-setting small { font-size: 10px; color: var(--muted); }
 .address-preview { display: flex; align-items: center; gap: 10px; padding: 4px 0; margin-top: 16px; color: var(--muted); }
-.address-preview > span { font-size: 10px; }
+
 .address-preview code { font-size: 12px; user-select: text; }
-.field-label { display: block; font-size: 12px; font-weight: 400; margin-top: 14px; color: var(--muted); }
-.field-label :deep(input) { margin-top: 8px; }
+.panel > .field-label { display: block; font-size: 12px; margin-top: 14px; }
+.relay-row .field-label { gap: 8px; }
 .action-row { display: flex; align-items: center; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
-.process-details { padding-top: 12px; border-top: 1px solid #e4efe7; }
+.process-details { padding-top: 12px; border-top: 1px solid var(--line); }
 .process-details summary { cursor: pointer; font-size: 11px; }
 .process-details p { margin-top: 8px; font-weight: 400; }
 .settings-footer { margin-top: auto; padding: 0 2px; display: flex; justify-content: space-between; gap: 10px; color: var(--muted); font-size: 10px; flex: none; }
-.relay-info { display: flex; align-items: center; justify-content: space-between; padding: 16px 0 0; border-top: 1px solid #293c300a; margin-top: 22px; font-size: 11px; color: var(--muted); }
+.appearance { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.appearance > span { display: flex; flex-direction: column; gap: 4px; }
+.appearance strong { font-size: 13px; font-weight: 400; }
+.appearance small { font-size: 10px; color: var(--muted); }
+.theme-seg { flex: none; }
+.relay-info { display: flex; align-items: center; justify-content: space-between; padding: 16px 0 0; border-top: 1px solid var(--line); margin-top: 22px; font-size: 11px; color: var(--muted); }
 
-.process-input {
-  display: block;
-  width: 100%;
-  min-height: 114px;
-  box-sizing: border-box;
-  margin: 8px 0;
-  padding: 10px 12px;
-  resize: vertical;
-  border: 1px solid #cce5d5;
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.75);
-  color: var(--ink);
-  font: 12px/1.8 'Cascadia Mono', Consolas, 'Microsoft YaHei', monospace;
-  outline: none;
-}
-
-.process-input:disabled { opacity: 0.55; }
-.process-input:focus { border-color: var(--green-400); box-shadow: 0 0 0 3px #34d39920; }
-
-.save-processes {
-  padding: 8px 12px;
-  border: 1px solid #c6e7d4;
-  border-radius: 10px;
-  background: #e3f6eb;
-  color: var(--green-700);
-  cursor: pointer;
-  font-size: 11px;
-  font-weight: 500;
-}
-.save-processes:hover:not(:disabled) { background: #d1f1df; }
-.save-processes.secondary { background: transparent; border-color: transparent; color: var(--muted); }
-.save-processes:disabled { opacity: .45; cursor: not-allowed; }
+.process-input { display: block; min-height: 114px; margin: 8px 0; }
 
 .hint {
   margin-top: 14px;
@@ -408,8 +407,8 @@ onMounted(async () => {
   color: #fff;
   display: grid;
   place-items: center;
-  background: #f3e1ea;
-  color: #b27292;
+  background: var(--sakura-soft);
+  color: var(--sakura-strong);
   box-shadow: none;
   transition: transform 0.15s cubic-bezier(0.34, 1.56, 0.64, 1), filter 0.2s ease, opacity 0.4s ease;
 }

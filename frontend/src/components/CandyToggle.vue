@@ -38,7 +38,7 @@ function toggle() {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 12px 4px;
+  padding: 12px 6px;
   cursor: pointer;
   border-radius: 10px;
   transition: background 0.2s ease, opacity 0.4s ease;
@@ -53,7 +53,7 @@ function toggle() {
 }
 
 .toggle-row:hover:not(.disabled) {
-  background: rgba(167, 243, 208, 0.25);
+  background: #3a9d720d;
 }
 
 .toggle-row.disabled {
@@ -72,16 +72,17 @@ function toggle() {
   width: 40px;
   height: 23px;
   border-radius: 999px;
-  background: #d7e4dc;
+  background: var(--track-off);
   position: relative;
-  transition: background 0.28s cubic-bezier(0.34, 1.56, 0.64, 1);
-  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.08);
+  transition: background 0.28s ease, box-shadow 0.28s ease;
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.08);
 }
 
 .toggle-track.on {
-  background: #78bf97;
-  box-shadow: none;
+  background: linear-gradient(180deg, #5bb88d, var(--brand));
+  box-shadow: 0 0 0 3px #3a9d7218;
 }
+.toggle-row:focus-visible { outline: 2px solid var(--brand); outline-offset: 0; }
 
 .toggle-knob {
   position: absolute;
@@ -92,18 +93,13 @@ function toggle() {
   border-radius: 50%;
   background: #fff;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
-  transition: transform 0.28s cubic-bezier(0.34, 1.8, 0.64, 1);
+  transition: transform 0.32s var(--ease-spring), width 0.2s ease;
 }
 
 .toggle-track.on .toggle-knob {
   transform: translateX(17px);
 }
 
-.toggle-row:active:not(.disabled) .toggle-knob {
-  transform: scale(0.85);
-}
-
-.toggle-row:active:not(.disabled) .toggle-track.on .toggle-knob {
-  transform: translateX(17px) scale(0.85);
-}
+.toggle-row:active:not(.disabled) .toggle-knob { width: 21px; }
+.toggle-row:active:not(.disabled) .toggle-track.on .toggle-knob { transform: translateX(13px); }
 </style>

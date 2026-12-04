@@ -19,11 +19,11 @@ import (
 // Wails/WebView2, reads user settings, writes HKCU or selects a remote node.
 func Run(pipe string, parentPID uint32) error {
 	if !windows.GetCurrentProcessToken().IsElevated() {
-		return errors.New("驱动 helper 需要管理员权限")
+		return errors.New("驱动助手需要管理员权限")
 	}
 	id := strings.TrimPrefix(pipe, pipePrefix)
 	if !strings.HasPrefix(pipe, pipePrefix) || len(id) != 64 || parentPID == 0 {
-		return errors.New("无效的 helper 启动参数")
+		return errors.New("驱动助手返回了无效的启动参数")
 	}
 	if _, err := hex.DecodeString(id); err != nil {
 		return err
@@ -80,7 +80,7 @@ func Run(pipe string, parentPID uint32) error {
 			return recoveryDone{}, nil
 		}
 		if !tunpolicy.LabEnabled {
-			return nil, errors.New("当前不是隔离验收构建，不允许启动 TUN")
+			return nil, errors.New("这个版本不能启动 TUN")
 		}
 		return tunrun.Run(*m.Policy, m.Port, m.Secret, m.Endpoint, gui)
 	})

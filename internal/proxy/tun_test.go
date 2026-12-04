@@ -78,7 +78,7 @@ func TestTUNDefaultOff(t *testing.T) {
 		t.Skip("isolated acceptance build")
 	}
 	m := NewManager()
-	if e := m.StartTUN(TUNRequest{Consent: true}); e == nil || !strings.Contains(e.Error(), "构建") {
+	if e := m.StartTUN(TUNRequest{Consent: true}); e == nil || !strings.Contains(e.Error(), "不能启动 TUN") {
 		t.Fatal(e)
 	}
 	if m.tun != nil || m.tunQuarantine {

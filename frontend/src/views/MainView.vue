@@ -460,7 +460,7 @@ onUnmounted(() => {
                   <svg v-if="index === 0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m13 3-9 11h7l-1 7 10-12h-7l1-6Z"/></svg>
                   <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 16a8 8 0 0 1 16 0H4ZM8 16l-2 3m10-3 2 3M12 8v8M5 12h14M20 14h1a2 2 0 0 1 0 4h-1M2 16h2"/></svg>
                 </span>
-                <span class="transport-copy"><strong>{{ t.title }}</strong><small>{{ (connected || connecting) && activeTransport !== t.key ? '断开后可切换' : index === 0 ? '直接连到节点' : '经 Turtleor 中转' }}</small></span>
+                <span class="transport-copy"><strong>{{ t.title }}</strong><small>{{ (connected || connecting) && activeTransport !== t.key ? '断开后可切换' : index === 0 ? '节点直接出网' : '节点经 WARP 出网' }}</small></span>
                 <span class="selection-mark" aria-hidden="true"><svg v-if="activeTransport === t.key && !scanning" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 8 3 3 5-6"/></svg></span>
               </button>
             </div>

@@ -54,7 +54,7 @@ func (w *wire) send(m message) error {
 		return err
 	}
 	if len(p) > maxMessage {
-		return errors.New("helper 消息超出大小限制")
+		return errors.New("驱动助手消息超出大小限制")
 	}
 	if err := w.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		return err
@@ -89,7 +89,7 @@ func (w *wire) receive(timeout time.Duration) (message, error) {
 	}
 	n := binary.LittleEndian.Uint32(size[:])
 	if n == 0 || n > maxMessage {
-		return m, errors.New("无效的 helper 消息长度")
+		return m, errors.New("驱动助手返回了无效的消息长度")
 	}
 	p := make([]byte, n)
 	if _, err := io.ReadFull(w.connection, p); err != nil {
@@ -102,10 +102,10 @@ func (w *wire) receive(timeout time.Duration) (message, error) {
 	}
 	var extra any
 	if err := d.Decode(&extra); err != io.EOF {
-		return m, errors.New("无效的 helper 消息内容")
+		return m, errors.New("驱动助手返回了无效的消息内容")
 	}
 	if m.Version != protocolVersion {
-		return m, errors.New("驱动 helper 版本不匹配，请使用同一版本的完整程序目录")
+		return m, errors.New("驱动助手版本不匹配，请使用同一版本的完整程序目录")
 	}
 	return m, nil
 }
@@ -125,7 +125,7 @@ func validateStart(m message) error {
 			return err
 		}
 		if m.Policy.HasProcess() {
-			return errors.New("进程路径仅可预演，实机验证前不允许激活")
+			return errors.New("进程路径规则目前只能预演，还不能实际生效")
 		}
 		return tunpolicy.ValidateBridge(m.Port, m.Secret, m.Endpoint)
 	}

@@ -41,7 +41,7 @@ func startClient(conn connection, request message, log func(string, string)) (*C
 		m, err := w.receive(time.Until(deadline))
 		if err != nil {
 			conn.Close()
-			return nil, fmt.Errorf("等待驱动 helper 就绪失败: %w", err)
+			return nil, fmt.Errorf("等待驱动助手就绪失败: %w", err)
 		}
 		switch m.Type {
 		case "log":
@@ -58,7 +58,7 @@ func startClient(conn connection, request message, log func(string, string)) (*C
 			return c, nil
 		default:
 			conn.Close()
-			return nil, errors.New("无效的 helper 启动响应")
+			return nil, errors.New("驱动助手返回了无效的启动响应")
 		}
 	}
 }
@@ -85,11 +85,11 @@ func (c *Client) readLoop(log func(string, string)) {
 				c.mu.Unlock()
 				return
 			default:
-				err = errors.New("无效的 helper 响应")
+				err = errors.New("驱动助手返回了无效的响应")
 			}
 		}
 		c.mu.Lock()
-		c.err = fmt.Errorf("驱动 helper 通信中断: %w", err)
+		c.err = fmt.Errorf("驱动助手通信中断: %w", err)
 		c.mu.Unlock()
 		return
 	}
@@ -139,14 +139,14 @@ func (c *Client) Close() error {
 			c.closeErr = c.Err()
 		case <-t.C:
 			c.w.Close()
-			c.closeErr = errors.New("等待驱动 helper 清理超时，请确认进程代理驱动状态")
+			c.closeErr = errors.New("等待驱动助手清理超时，请确认进程代理驱动状态")
 		}
 	})
 	if c.processDone != nil {
 		select {
 		case <-c.processDone:
 		case <-time.After(5 * time.Second):
-			return errors.Join(c.closeErr, errors.New("驱动 helper 尚未退出，请确认驱动清理状态"))
+			return errors.Join(c.closeErr, errors.New("驱动助手尚未退出，请确认驱动清理状态"))
 		}
 	}
 	return c.closeErr

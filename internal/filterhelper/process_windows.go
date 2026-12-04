@@ -60,10 +60,10 @@ func elevate(exe, arguments string) (windows.Handle, error) {
 		if errors.Is(callErr, windows.ERROR_CANCELLED) {
 			return 0, errors.New("已取消进程代理授权；普通代理仍可使用")
 		}
-		return 0, fmt.Errorf("请求驱动 helper 管理员权限失败: %w", callErr)
+		return 0, fmt.Errorf("请求驱动助手管理员权限失败: %w", callErr)
 	}
 	if info.Process == 0 {
-		return 0, errors.New("未能取得驱动 helper 进程句柄")
+		return 0, errors.New("未能取得驱动助手进程句柄")
 	}
 	return info.Process, nil
 }
@@ -89,7 +89,7 @@ func verifyPeer(pipe windows.Handle, expectedPID uint32, server bool) error {
 		return err
 	}
 	if actual != expectedPID {
-		return errors.New("驱动 helper 管道身份校验失败")
+		return errors.New("驱动助手管道身份校验失败")
 	}
 	return nil
 }
@@ -117,7 +117,7 @@ func verifyParent(pipe windows.Handle, parentPID uint32, self string) (windows.H
 		return 0, err
 	}
 	if !strings.EqualFold(filepath.Dir(parentPath), filepath.Dir(selfPath)) || strings.EqualFold(parentPath, selfPath) {
-		return 0, errors.New("驱动 helper 必须由同目录的主程序启动")
+		return 0, errors.New("驱动助手必须由同目录的主程序启动")
 	}
 	var parentSession, selfSession uint32
 	if err := windows.ProcessIdToSessionId(parentPID, &parentSession); err != nil {
@@ -127,7 +127,7 @@ func verifyParent(pipe windows.Handle, parentPID uint32, self string) (windows.H
 		return 0, err
 	}
 	if parentSession != selfSession {
-		return 0, errors.New("驱动 helper 与主程序不属于同一登录会话")
+		return 0, errors.New("驱动助手与主程序不属于同一登录会话")
 	}
 	if state, err := windows.WaitForSingleObject(h, 0); err != nil || state != uint32(windows.WAIT_TIMEOUT) {
 		return 0, errors.New("主程序已经退出")

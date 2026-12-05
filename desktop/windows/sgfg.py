@@ -105,7 +105,11 @@ $capture=@(Get-NetRoute | Where-Object { $_.InterfaceIndex -in $vpn.ifIndex -and
 def read_node(label):
     nodes, _ = mg.nodes(sys.modules[__name__])
     selected = label or nodes["default"]
+    if not selected:
+        raise ValueError("请先添加并选择桌面节点。")
     mg.node_id(selected)
+    if selected not in nodes["nodes"]:
+        raise ValueError("所选桌面节点不存在。")
     return selected, nodes["nodes"][selected]
 
 
@@ -379,7 +383,6 @@ def supervise(label, tun):
              "session": uuid.uuid4().hex}
     pending_id, handled_id = None, None
     profile = mg.profile(sys.modules[__name__], tun)
-    trace = mg.Connections()
     next_update, update_thread = time.monotonic() + 30, None
 
     def update_geo():
@@ -428,14 +431,19 @@ def supervise(label, tun):
                 raise RuntimeError("OMHY v1.4.0 release hash mismatch.")
             config, transport = make_configs(node, network, tun, uuid.uuid4().hex, state)
             check_config(config)
+            # Each stderr reader retains its own generation's collector; late log
+            # records from a superseded core must never be attributed to the new one.
+            trace = mg.Connections()
             trace.configure(json.loads(config), tun)
             state["generation"] = uuid.uuid4().hex
+            state["traceStatus"] = "pending"
             state.pop("policyError", None)
             if tun and channel is None:
                 channel = guard.Channel()
                 if channel.request("ARM " + str(network["index"])) != "ARMING":
                     raise RuntimeError("Could not establish persistent SGFG quarantine.")
                 armed_index = network["index"]
+                mg.cleanup_tun_traces(sys.modules[__name__], state["session"], previous=True)
                 state["guard"] = "ARMING"
                 save_state(state)
             sing = launch([str(SING), "run", "-c", "stdin"], "sing", sp.PIPE)
@@ -502,19 +510,17 @@ def supervise(label, tun):
                     now = time.monotonic()
                     if now >= next_trace:
                         next_trace = now + 1
-                        seq, rows = trace.snapshot()
-                        if seq != last_trace:
-                            data = mg.encode({"session": state["session"], "generation": state["generation"], "rows": rows})
+                        try:
+                            last_trace = mg.publish_connections(sys.modules[__name__], state, trace, last_trace)
+                            delivery = "published"
+                        except OSError:
+                            delivery = "write-error"  # Retry the same snapshot on the next tick.
+                        if delivery != state.get("traceStatus"):
+                            state["traceStatus"] = delivery
                             try:
-                                if tun:
-                                    with guard.filtered_user_for_status() as medium:
-                                        if medium:
-                                            mg.atomic(PRIVATE / "connections.json", data)
-                                else:
-                                    mg.atomic(PRIVATE / "connections.json", data)
-                                last_trace = seq
+                                save_state(state)
                             except OSError:
-                                pass
+                                pass  # Optional diagnostic reporting must not break connectivity.
                     if now >= next_update and (update_thread is None or not update_thread.is_alive()):
                         next_update = now + 300
                         update_thread = threading.Thread(target=update_geo, daemon=True)
@@ -600,6 +606,10 @@ def supervise(label, tun):
                 K.CloseHandle(job)
             if tun:
                 state["guard"] = guard.status()
+                if armed_index is not None:
+                    # Optional diagnostics run AFTER Guard isolate/release and
+                    # child-job teardown, and remove only this session's file.
+                    mg.cleanup_tun_traces(sys.modules[__name__], state["session"])
             try:
                 save_state(state)
             finally:

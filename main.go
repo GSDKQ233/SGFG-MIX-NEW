@@ -51,10 +51,7 @@ func main() {
 	})
 	svc.attachApp(app)
 
-	route := "/"
-	if page := requestedDesktopPage(os.Args); page != "" {
-		route += "#" + page
-	}
+	route := desktopStartupURL(os.Args, managedDesktopEdition)
 	mainWindow := app.Window.NewWithOptions(application.WebviewWindowOptions{
 		URL:              route,
 		Title:            "神龟翻滚 SGFG-VUE " + Version,

@@ -198,6 +198,32 @@ namespace SgfgDesktop
             if (id == 0 || id != lease)
                 throw new InvalidOperationException("not this TUN control session");
         }
+        static Link WaitForTun(Process process)
+        {
+            var clock = Stopwatch.StartNew();
+            InvalidOperationException pending = null;
+            do
+            {
+                if (process.HasExited)
+                    throw new InvalidOperationException("sing-box exited before SGFG TUN became ready");
+                if (Link.ClashOwnsRoute())
+                    throw new InvalidOperationException("Mihomo owns a default route");
+                try
+                {
+                    var link = Link.Tun();
+                    if (!Link.DefaultRoutes().Contains(link.Index))
+                        throw new InvalidOperationException("SGFG default route is missing");
+                    return link;
+                }
+                catch (InvalidOperationException ex)
+                {
+                    pending = ex;
+                }
+                Thread.Sleep(100);
+            } while (clock.Elapsed < TimeSpan.FromSeconds(5));
+            throw new InvalidOperationException("SGFG TUN readiness timed out: " + pending.Message, pending);
+        }
+
         internal void Ready(long id, int supervisor, int pid)
         {
             lock (gate)
@@ -209,9 +235,6 @@ namespace SgfgDesktop
                 {
                     if (Link.ClashOwnsRoute())
                         throw new InvalidOperationException("Mihomo owns a default route");
-                    tun = Link.Tun();
-                    if (!Link.DefaultRoutes().Contains(tun.Index))
-                        throw new InvalidOperationException("SGFG default route is missing");
                     imageLock = File.Open(Wfp.Backend, FileMode.Open, FileAccess.Read, FileShare.Read);
                     if (Wfp.HashFile(Wfp.Backend) != Wfp.BackendSha)
                         throw new InvalidOperationException("sing-box image changed");
@@ -220,6 +243,11 @@ namespace SgfgDesktop
                        Control.ParentId(backend) != supervisor || backend.HasExited)
                         throw new InvalidOperationException("unrelated backend process");
                     RequireSoleBackend(pid);
+                    // The loopback listener can appear before Windows finishes creating and
+                    // configuring Wintun. Keep the persistent barrier in place while waiting.
+                    tun = WaitForTun(backend);
+                    if (Link.Physical(wan.Index).Luid != wan.Luid)
+                        throw new InvalidOperationException("physical uplink changed during TUN setup");
                     var watched = backend;
                     watched.Exited += delegate
                     {

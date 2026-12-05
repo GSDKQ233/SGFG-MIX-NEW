@@ -53,9 +53,10 @@ def read(path, fallback, limit=2_000_000):
     return json.loads(data.decode("utf-8-sig"))
 
 
-def atomic(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".sgfg-", suffix=".tmp")
+def atomic(path, data, *, create_parent=True, temp_prefix=".sgfg-"):
+    if create_parent:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=temp_prefix, suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
@@ -437,7 +438,6 @@ class Connections:
         self.seq = 0
         self.offset = 1
         self.rules = []
-        self.final = ""
 
     def configure(self, config, tun):
         with self.lock:
@@ -446,15 +446,12 @@ class Connections:
             self.seq += 1
             self.offset = 3 if tun else 1
             self.rules = config["route"]["rules"][self.offset:]
-            self.final = config["route"]["final"]
 
     def accept(self, line):
         found = re.search(r"\[(\d+)\s+[^\]]+\]\s+(.+)", line)
         if not found:
             return
         key, msg = found.groups()
-        if "node-wire" in msg or "node-physical" in msg:
-            return
         with self.lock:
             origin = re.search(r"inbound/mixed\[apps\]: inbound connection from 127\.0\.0\.1:(\d+)", msg)
             if origin:
@@ -463,11 +460,14 @@ class Connections:
                     self.origins.pop(next(iter(self.origins)))
                 return
             row = self.rows.get(key)
-            if re.search(r"inbound/(?:mixed|tun)\[(?:apps|tun-in)\]: inbound (?:packet )?connection to ", msg):
-                dst = msg.rsplit(" to ", 1)[-1].strip()
+            inbound = re.match(r"inbound/(?:mixed\[(apps)\]|tun\[(tun-in)\]): inbound (packet )?connection to (.+)$", msg)
+            if inbound:
+                dst = inbound[4].strip()
                 if not re.fullmatch(r"[\w.:%\[\]-]{1,300}", dst):
                     return
-                row = self.rows[key] = {"id": key, "time": time.strftime("%H:%M:%S"), "target": dst, "process": "",
+                row = self.rows[key] = {"id": key, "time": time.strftime("%H:%M:%S"), "seenMonoNs": time.monotonic_ns(),
+                                         "inbound": inbound[1] or inbound[2], "network": "udp" if inbound[3] else "tcp",
+                                         "target": dst, "process": "",
                                          "sourcePort": self.origins.pop(key, 0), "rule": "", "outbound": "", "result": "已接入"}
                 while len(self.rows) > 45:
                     self.rows.pop(next(iter(self.rows)))
@@ -479,6 +479,8 @@ class Connections:
                 i = int(re.search(r"\bmatch\[(\d+)\]", msg)[1]) - self.offset
                 if 0 <= i < len(self.rules):
                     rule = self.rules[i]
+                    if rule.get("action", "route") not in ("route", "reject"):
+                        return  # A DNS resolution or sniff action does not choose the outbound.
                     field = next((k for k in MATCHERS if k in rule), "rule")
                     row["rule"] = "#%s  %s  %s" % (i + 1, field, ", ".join(rule.get(field, []))[:100])
                     if rule.get("action") == "reject":
@@ -486,8 +488,8 @@ class Connections:
             elif re.search(r"outbound/\w+\[(omhy|direct)\]: outbound (packet )?connection to ", msg):
                 tag = re.search(r"outbound/\w+\[(omhy|direct)\]", msg)[1]
                 row.update(outbound=tag, result="已选出口")
-                if not row["rule"] and tag == self.final:
-                    row["rule"] = "兜底 / 无内核规则编号"
+                if not row["rule"]:
+                    row["rule"] = "内核未报告可关联的规则编号"
             elif "ERROR" in line[:found.start()] or re.search(r"\b(error|failed|refused|timeout|unreachable)\b", msg, re.I):
                 row["result"] = "连接出错"
             elif "connection closed" in msg.lower():
@@ -502,6 +504,118 @@ class Connections:
             return self.seq, [dict(r) for r in reversed(self.rows.values())]
 
 
+# Files under ProgramData can be read by other local accounts. Only ciphertext
+# ever reaches that directory. The installer owns and checks its ACL on upgrade.
+# A unique filename also lets an exiting session clean up without deleting its successor.
+TRACE_LIMIT = 256 * 1024
+TUN_TRACE_NAME = re.compile(r"tun-connections-([0-9a-f]{32})\.dpapi(?:-[a-z0-9_]{1,32}\.tmp)?")
+
+
+def tun_trace_path(sg, session):
+    if not isinstance(session, str) or not re.fullmatch(r"[0-9a-f]{32}", session):
+        raise ValueError("无效的 TUN 会话标识。")
+    return sg.guard.SHARED / ("tun-connections-" + session + ".dpapi")
+
+
+def cleanup_tun_traces(sg, session, *, previous=False):
+    """Sweep old sessions only with the Guard lease; remove our own after release."""
+    path = tun_trace_path(sg, session)
+    pattern = "tun-connections-*" if previous else path.name + "*"
+    with contextlib.suppress(OSError):
+        for p in path.parent.glob(pattern):
+            m = TUN_TRACE_NAME.fullmatch(p.name)
+            if m and (m[1] != session if previous else m[1] == session):
+                with contextlib.suppress(OSError):
+                    p.unlink(missing_ok=True)
+
+
+def publish_connections(sg, state, trace, published):
+    seq, rows = trace.snapshot()
+    if seq == published:
+        return published
+    payload = encode({"session": state["session"], "generation": state["generation"], "rows": rows})
+    if state["mode"] == "tun":
+        # CurrentUser DPAPI, not LocalMachine: a split-token administrator's
+        # normal GUI can read its own elevated session without opening up the file.
+        path = tun_trace_path(sg, state["session"])
+        atomic(path, sg.dpapi(payload, encrypt=True), create_parent=False, temp_prefix=path.name + "-")
+    else:
+        # A proxy could also have been launched with elevated rights. Never
+        # dereference a user-writable path while holding that token.
+        scope = sg.guard.filtered_user_for_status() if sg.ctypes.windll.shell32.IsUserAnAdmin() else contextlib.nullcontext(True)
+        with scope as ordinary:
+            if not ordinary:
+                raise PermissionError("不能以普通权限发布连接证据。")
+            atomic(sg.PRIVATE / "connections.json", payload)
+    return seq  # A vetoed/failed publication never acknowledges this sequence.
+
+
+def diagnostic_state(sg):
+    guard = sg.guard.status()
+    if guard not in ("IDLE", "OFFLINE", "ACTIVE"):
+        return {}
+    tun = guard == "ACTIVE"
+    # Guard ACTIVE is an authenticated service observation. The medium GUI
+    # need not (and may not) open the elevated supervisor's event. For
+    # ordinary proxy mode a leftover running status file alone is not live.
+    if not tun:
+        event = sg.active_event(write=False)
+        if not event:
+            return {}
+        sg.K.CloseHandle(event)
+    state = sg.read_state(tun=tun)
+    if (isinstance(state, dict) and state.get("phase") == "running" and state.get("mode") == ("tun" if tun else "proxy")
+            and all(isinstance(state.get(k), str) and re.fullmatch(r"[0-9a-f]{32}", state[k])
+                    for k in ("session", "generation"))):
+        return state
+    return {}
+
+
+def read_connections(sg, state):
+    def empty(reason):
+        return {"rows": [], "reason": reason}
+    if not state:
+        return empty("没有可读取的活动连接会话。")
+    if state.get("traceStatus") == "write-error":
+        return empty("当前会话未能写入连接证据，正在重试。")
+    tun = state["mode"] == "tun"
+    path = tun_trace_path(sg, state["session"]) if tun else sg.PRIVATE / "connections.json"
+    try:
+        with path.open("rb") as f:
+            raw = f.read(TRACE_LIMIT + 1)
+        if len(raw) > TRACE_LIMIT:
+            raise ValueError()
+        if tun:
+            raw = sg.dpapi(raw)
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("rows"), list) or len(data["rows"]) > 45:
+            raise ValueError()
+        if not all(isinstance(r, dict) for r in data["rows"]):
+            raise ValueError()
+        if any(data.get(k) != state[k] for k in ("session", "generation")):
+            return empty("尚无本次会话及当前节点的连接证据。")
+        return {"session": data["session"], "generation": data["generation"], "rows": data["rows"],
+                "reason": "" if data["rows"] else "已读取当前快照，内核尚无可展示的连接。"}
+    except FileNotFoundError:
+        return empty("尚未收到当前会话的连接证据快照。")
+    except OSError:
+        return empty("当前 Windows 账号无法读取或解密连接证据。" if tun else "当前 Windows 账号无法读取连接证据。")
+    except (ValueError, RecursionError):
+        return empty("连接证据格式无效或超出限制。")
+
+
+def matched_probe(rows, host, port, started):
+    # The OS-wide TUN and the local explicit proxy are distinct inbounds: this
+    # test makes a SOCKS CONNECT, so only the latter is evidence for this request.
+    dest = ("[" + host + "]" if ":" in host else host) + ":443"
+    for row in rows:
+        if (row.get("inbound") == "apps" and row.get("network") == "tcp"
+                and type(row.get("seenMonoNs")) is int and row["seenMonoNs"] >= started
+                and row.get("sourcePort") == port and str(row.get("target", "")).lower() == dest
+                and row.get("outbound") in ("omhy", "direct", "reject")):
+            return row
+
+
 def profile(sg, tun=False):
     directory = (sg.guard.SHARED if tun else sg.PRIVATE) / "manager"
     return Profile(sg.policy_dir(tun), directory, sg.SING)
@@ -509,8 +623,12 @@ def profile(sg, tun=False):
 
 def nodes(sg):
     file = sg.PRIVATE / "nodes.dpapi"
-    with file.open("rb") as f:
-        encrypted = f.read(256_001)
+    try:
+        with file.open("rb") as f:
+            encrypted = f.read(256_001)
+    except FileNotFoundError:
+        # A fresh profile has no vault. Do not mask corruption or DPAPI failures.
+        return {"nodes": {}, "default": ""}, "uninitialized"
     if len(encrypted) > 256_000:
         raise ValueError("节点文件过大。")
     p = json.loads(sg.dpapi(encrypted))
@@ -590,7 +708,7 @@ def edit_node(sg, req, delete=False):
                 if not isinstance(val[k], str) or not 1 <= len(val[k]) <= 2048:
                     raise ValueError("新节点需要认证密码和 Mariner 密码。")
             arr[key] = val
-            if req.get("default") is True:
+            if not data["default"] or req.get("default") is True:
                 data["default"] = key
         atomic(sg.PRIVATE / "nodes.dpapi", sg.dpapi(encode(data), encrypt=True))
     result = public_nodes(sg)
@@ -636,11 +754,7 @@ def execute(sg, action, req):
     if action == "test-route":
         return test_route(sg, hostname(req["target"]))
     if action == "flows":
-        state = sg.read_state(tun=sg.guard.status() == "ACTIVE")
-        if state.get("phase") != "running":
-            return {"rows": []}
-        data = read(sg.PRIVATE / "connections.json", {})
-        return data if data.get("session") == state.get("session") and data.get("generation") == state.get("generation") else {"rows": []}
+        return read_connections(sg, diagnostic_state(sg))
     if action == "geo-settings":
         pr.geo_settings(req["auto"], req["hours"], req["source"])
         return pr.geo()
@@ -657,10 +771,11 @@ def execute(sg, action, req):
 
 def test_route(sg, host):
     import ssl
-    from node_health import take, address
-    state = sg.read_state(tun=sg.guard.status() == "ACTIVE")
-    if state.get("phase") != "running":
-        raise ValueError("请先连接 SGFG。")
+    from node_health import take, address, socks_failure
+    state = diagnostic_state(sg)
+    if not state:
+        raise ValueError("请先连接 SGFG，并等待当前会话就绪。")
+    started = time.monotonic_ns()
     port = 0
     try:
         with socket.create_connection(("127.0.0.1", sg.FRONT), timeout=8) as sock:
@@ -671,7 +786,7 @@ def test_route(sg, host):
             sock.sendall(b"\x05\x01\x00" + address(host) + b"\x01\xbb")
             ver, rc, _, at = take(sock, 4)
             if ver != 5 or rc:
-                raise OSError("SOCKS 返回 %d" % rc)
+                raise socks_failure(ver, rc)
             size = 4 if at == 1 else 16 if at == 4 else take(sock, 1)[0] if at == 3 else 0
             if not size:
                 raise OSError("SOCKS 响应地址无效。")
@@ -687,14 +802,25 @@ def test_route(sg, host):
     except OSError as e:
         result = "连接失败 · " + str(e)[:140]
     end = time.monotonic() + 3
+    reason = "未连到本地 SOCKS 入口。"
     while port and time.monotonic() < end:
-        evidence = read(sg.PRIVATE / "connections.json", {})
-        if evidence.get("session") == state.get("session") and evidence.get("generation") == state.get("generation"):
-            found = next((r for r in evidence["rows"] if r.get("sourcePort") == port and r.get("outbound")), None)
-            if found:
-                return {"result": result, "outbound": found["outbound"], "reason": found["rule"], "id": found["id"]}
+        latest = sg.read_state(tun=state["mode"] == "tun")
+        if not isinstance(latest, dict) or latest.get("phase") != "running" or any(
+                latest.get(k) != state[k] for k in ("session", "generation", "mode")):
+            reason = "探测期间会话或节点已改变，未归属到任何出口。"
+            break
+        data = read_connections(sg, latest)
+        found = matched_probe(data["rows"], host, port, started)
+        if found:
+            # The request may have overlapped a node switch, stop, or core restart.
+            current = diagnostic_state(sg)
+            if any(current.get(k) != state[k] for k in ("session", "generation", "mode")):
+                reason = "探测期间会话或节点已改变，未归属到任何出口。"
+                break
+            return {"result": result, "outbound": found["outbound"], "reason": found.get("rule", ""), "id": found.get("id", "")}
+        reason = data["reason"] or "已收到内核快照，但没有与本次 SOCKS 请求匹配的出口记录。"
         time.sleep(.15)
-    return {"result": result, "outbound": "尚无内核证据", "reason": "", "id": ""}
+    return {"result": result, "outbound": "尚无内核证据", "reason": reason, "id": ""}
 
 
 def sync_protected(sg):

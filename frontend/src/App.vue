@@ -6,12 +6,13 @@ import { onMounted, onUnmounted, ref } from 'vue'
 import { Events } from '@wailsio/runtime'
 import DesktopManager from './views/DesktopManager.vue'
 
-const isOptions = window.location.hash.replace(/^#\/?/, '').startsWith('options')
-const managed = ref(!isOptions && window.location.hash === '#/manage')
+const desktopEdition = new URLSearchParams(window.location.search).get('edition') === 'desktop'
+const isOptions = !desktopEdition && window.location.hash.replace(/^#\/?/, '').startsWith('options')
+const managed = ref(desktopEdition || (!isOptions && window.location.hash === '#/manage'))
 const visited = ref(managed.value)
 function windowManager() { window.location.hash='/manage' }
 function home() { window.location.hash='/' }
-function navigate() { managed.value = window.location.hash === '#/manage'; if (managed.value) visited.value = true }
+function navigate() { managed.value = desktopEdition || window.location.hash === '#/manage'; if (managed.value) visited.value = true }
 let off: (() => void) | undefined
 onMounted(() => {
   if (isOptions) return
@@ -25,8 +26,8 @@ onUnmounted(() => { window.removeEventListener('hashchange', navigate); off?.() 
 <template>
   <OptionsView v-if="isOptions" />
   <template v-else>
-    <MainView v-show="!managed" @manage="windowManager" />
-    <DesktopManager v-if="visited" v-show="managed" :active="managed" @back="home" />
+    <MainView v-if="!desktopEdition" v-show="!managed" @manage="windowManager" />
+    <DesktopManager v-if="visited" v-show="managed" :active="managed" :show-back="!desktopEdition" @back="home" />
   </template>
   <ToastHost />
 </template>

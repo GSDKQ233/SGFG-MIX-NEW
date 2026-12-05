@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -121,10 +122,16 @@ namespace SgfgDesktop
                 return result;
             }
         }
-        internal static int Elevate(string action, string node)
+        internal const int ElevationCancelled = 1223; // Win32 ERROR_CANCELLED, not access denied.
+        const string CallerUiArgument = "--caller-ui";
+        static bool ProtectedAction(string op)
+        {
+            return op == "start-tun" || op == "stop-tun" || op == "recover" || op == "sync-protected";
+        }
+        internal static int Elevate(string action, string node, bool callerUi = true)
         {
             Trusted();
-            if (action != "recover" && action != "stop-tun" && action != "start-tun" && action != "sync-protected")
+            if (!ProtectedAction(action))
                 throw new ArgumentException();
             if (Control.Elevated())
             {
@@ -153,14 +160,25 @@ namespace SgfgDesktop
             }
             if (action == "start-tun" && Link.ClashOwnsRoute())
                 throw new InvalidOperationException("Clash TUN owns a default route.");
-            var info = new ProcessStartInfo(Exe, action + (action == "start-tun" ? " " + Node(node) : String.Empty))
+            // ShellExecute cannot redirect stderr across elevation. Forward only a fixed
+            // presentation flag (never a callback, path, pipe or command from the caller).
+            var info = new ProcessStartInfo(Exe, action + (action == "start-tun" ? " " + Node(node) : String.Empty) +
+                (callerUi ? " " + CallerUiArgument : String.Empty))
             {
                 UseShellExecute = true,
                 Verb = "runas",
                 WorkingDirectory = Home,
                 WindowStyle = ProcessWindowStyle.Hidden
             };
-            using (var p = Process.Start(info))
+            Process child;
+            try { child = Process.Start(info); }
+            catch (Win32Exception e)
+            {
+                // A dismissed consent prompt is a completed interaction, not a second modal.
+                if (e.NativeErrorCode == ElevationCancelled) return ElevationCancelled;
+                throw;
+            }
+            using (var p = child)
             {
                 p.WaitForExit();
                 return p.ExitCode;
@@ -232,6 +250,10 @@ namespace SgfgDesktop
         internal static int RunDesktop(string[] args)
         {
             string op = args.Length == 0 ? (String.Equals(Process.GetCurrentProcess().MainModule.FileName,Exe,StringComparison.OrdinalIgnoreCase) ? "gui" : "install") : args[0];
+            // The environment marker also reaches the helper via sgfg.py stop. The
+            // fixed argument carries the same display preference across runas.
+            bool uiArg = args.Length > 1 && args[args.Length - 1] == CallerUiArgument;
+            bool callerUi = uiArg || Environment.GetEnvironmentVariable("SGFG_DESKTOP_CALLER_UI") == "1";
             try
             {
                 if(op=="kernel-plan-and-canary"){Trusted();return Diagnostics.Run(false, args.Length == 2 ? args[1] : null);}
@@ -255,8 +277,8 @@ namespace SgfgDesktop
                     Trusted();
                     return Diagnostics.Lease(Int32.Parse(args[1]), Int32.Parse(args[2]));
                 }
-                if (op == "recover" || op == "start-tun" || op == "stop-tun" || op == "sync-protected")
-                    return Elevate(op, args.Length >= 2 ? Node(args[1]) : "B");
+                if (ProtectedAction(op))
+                    return Elevate(op, args.Length - (uiArg ? 1 : 0) >= 2 ? Node(args[1]) : "B", callerUi);
                 if (op == "setup-user" && args.Length == 3)
                 {
                     Trusted();
@@ -328,8 +350,17 @@ namespace SgfgDesktop
             {
                 try
                 {
-                    Console.Error.WriteLine(e.Message);
-                    if (op == "start-tun" || op == "recover" || op == "stop-tun" || op == "sync-protected")
+                    // WinExe does not always have a console. Write the redirected
+                    // stderr handle directly, independent of the current OEM code page.
+                    byte[] bytes = Encoding.UTF8.GetBytes(e.Message + Environment.NewLine);
+                    var stderr = Console.OpenStandardError();
+                    stderr.Write(bytes, 0, bytes.Length);
+                    stderr.Flush();
+                }
+                catch { }
+                try
+                {
+                    if (ProtectedAction(op) && !callerUi)
                         MessageBox.Show(e.Message, "SGFG", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
                 catch { }
@@ -622,6 +653,8 @@ namespace SgfgDesktop
         }
         static void Check(int rc)
         {
+            if (rc == Desktop.ElevationCancelled)
+                throw new OperationCanceledException("已取消 Windows 授权，本次操作未执行。");
             if (rc != 0)
                 throw new InvalidOperationException("操作没有完成，请在「查看状态」里确认后再试。");
         }
@@ -894,10 +927,12 @@ namespace SgfgDesktop
             Task.Factory.StartNew(delegate
             {
                 string error = null;
+                bool cancelled = false;
                 try
                 {
                     action();
                 }
+                catch (OperationCanceledException ex) { error = ex.Message; cancelled = true; }
                 catch (Exception ex) { error = ex.Message; }
                 try
                 {
@@ -907,7 +942,7 @@ namespace SgfgDesktop
                         Refresh();
                         var msg = error ?? success;
                         if (!String.IsNullOrEmpty(msg))
-                            icon.ShowBalloonTip(3500, error == null ? "SGFG" : "SGFG · 操作没有完成", msg.Length > 230 ? msg.Substring(0, 230) : msg, error == null ? ToolTipIcon.Info : ToolTipIcon.Warning);
+                            icon.ShowBalloonTip(3500, error == null || cancelled ? "SGFG" : "SGFG · 操作没有完成", msg.Length > 230 ? msg.Substring(0, 230) : msg, error == null || cancelled ? ToolTipIcon.Info : ToolTipIcon.Warning);
                     });
                 }
                 catch (InvalidOperationException) { }

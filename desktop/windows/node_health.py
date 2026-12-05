@@ -32,6 +32,16 @@ def address(host):
         return bytes([3, len(b)]) + b
 
 
+def socks_failure(version, code):
+    if version != 5:
+        return OSError("收到非 SOCKS5 响应。")
+    # REP 0x04 is host unreachable. It does not say whether the local
+    # interface, remote node, or destination lacks usable IPv6.
+    if code == 4:
+        return OSError("SOCKS5 返回 4：目标主机不可达。")
+    return OSError("SOCKS5 返回 %d" % code)
+
+
 def socks(port, key, command, host, remote_port):
     s = socket.create_connection(("127.0.0.1", port), timeout=6)
     try:
@@ -45,7 +55,7 @@ def socks(port, key, command, host, remote_port):
         s.sendall(bytes([5, command, 0]) + address(host) + struct.pack("!H", remote_port))
         v, rc, _, at = take(s, 4)
         if v != 5 or rc:
-            raise OSError("SOCKS 结果 %d" % rc)
+            raise socks_failure(v, rc)
         if at == 1:
             bind = socket.inet_ntop(socket.AF_INET, take(s, 4))
         elif at == 4:

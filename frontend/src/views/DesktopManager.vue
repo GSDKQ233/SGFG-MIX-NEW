@@ -3,10 +3,10 @@ import { computed, nextTick, ref, watch, onUnmounted } from 'vue'
 import { Window } from '@wailsio/runtime'
 import TitleBar from '../components/TitleBar.vue'
 import CandyToggle from '../components/CandyToggle.vue'
-import { desktop, fields, fieldLabels, ruleField, ruleValues, shortVersion, dateValue } from '../desktopBridge'
+import { desktop, DesktopElevationCancelled, fields, fieldLabels, ruleField, ruleValues, shortVersion, dateValue } from '../desktopBridge'
 import type { Summary, Rule, State, Preferences, Node } from '../desktopBridge'
 
-const props=defineProps<{active:boolean}>()
+const props=defineProps<{active:boolean; showBack:boolean}>()
 defineEmits<{(e:'back'):void}>()
 const sections=['连接','规则','节点','分流诊断','Geo 更新']
 const icons:Record<string,string>={
@@ -16,7 +16,8 @@ const icons:Record<string,string>={
  '分流诊断':'M3 12h4l3-7 4 14 3-7h4',
  'Geo 更新':'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9s1.3-6.4 3.8-9Z'}
 const tab=ref('连接'), summary=ref<Summary>(), state=ref<State>({active:false})
-const busy=ref(false), message=ref(''), failed=ref(false)
+const busy=ref(false), message=ref(''), notice=ref<'info'|'success'|'error'>('info')
+const failed=computed(()=>notice.value==='error')
 const rules=ref<Rule[]>([]), final=ref('omhy'), dirty=ref(false), revision=ref('')
 const sel=ref(-1), filter=ref(''), dialog=ref(''), confirmText=ref('')
 let confirmAction:(()=>void)|undefined
@@ -31,7 +32,7 @@ const probeResults=ref<Record<string,Record<string,string>>>({})
 const input=ref({target:'',process:'',ips:'',tun:false}), diagnosis=ref(''), trace=ref('')
 type Flow={id:string;time:string;process:string;target:string;rule:string;outbound:string;result:string}
 const flows=ref<Flow[]>([])
-const flowErr=ref('')
+const flowErr=ref(''), flowReason=ref('')
 const displayed=computed(()=>{
  const seen=new Map<string,number>(), term=filter.value.trim().toLowerCase()
  return rules.value.map((rule,index)=>{
@@ -48,7 +49,7 @@ let timer:number|undefined, reading=false
 const dialogEl=ref<HTMLFormElement|null>(null)
 watch(dialog,v=>{if(v)void nextTick(()=>dialogEl.value?.querySelector<HTMLElement>('input:not([readonly]),textarea,select,button')?.focus())})
 const liveClass=computed(()=>state.value.guard==='LOCKED'?'bad':state.value.active?'ok':'')
-function tell(text:string,bad=false){message.value=text;failed.value=bad}
+function tell(text:string,bad=false){message.value=text;notice.value=bad?'error':'info'}
 async function refresh(force=false){
  const data=await desktop<Summary>('summary')
  summary.value=data
@@ -60,15 +61,18 @@ async function refresh(force=false){
 async function run<T>(title:string,fn:()=>Promise<T>,reload=false,force=false):Promise<T|undefined>{
  if(busy.value)return
  busy.value=true;tell(title+'…')
- try{const result=await fn();if(reload)await refresh(force);tell(title+'完成');return result}
- catch(e){tell(String(e instanceof Error?e.message:e),true)}
+ try{const result=await fn();if(reload)await refresh(force);tell(title+'完成');notice.value='success';return result}
+ catch(e){tell(String(e instanceof Error?e.message:e),!(e instanceof DesktopElevationCancelled))}
  finally{busy.value=false}
 }
 async function poll(){
  if(reading||!props.active)return;reading=true
  try{state.value=await desktop<State>('status')
-   if(tab.value==='分流诊断'){flows.value=(await desktop<{rows:Flow[]}>('flows')).rows;flowErr.value=''}
- }catch(e){flowErr.value=String(e)}finally{reading=false}
+   if(tab.value==='分流诊断'){
+     const snapshot=await desktop<{rows:Flow[];reason?:string}>('flows')
+     flows.value=snapshot.rows;flowReason.value=snapshot.reason||'';flowErr.value=''
+   }
+ }catch(e){flows.value=[];flowReason.value='';flowErr.value=String(e)}finally{reading=false}
 }
 watch(()=>props.active,on=>{window.clearInterval(timer);if(on){void run('读取桌面设置',()=>refresh());void poll();timer=window.setInterval(poll,2700)}},{immediate:true})
 watch(tab,v=>{if(v==='分流诊断')void poll()})
@@ -105,25 +109,35 @@ async function saveNode(){
 function testNode(){const id=selectedNode.value;void run('测试节点 '+id,async()=>{probeResults.value[id]=await desktop<Record<string,string>>('node-test',{id})})}
 async function inspect(real:boolean){
  const q={...input.value};if(!q.target.trim()){tell('请填写域名或 IP',true);return}
- await run(real?'用当前连接实测 HTTPS':'预演已保存规则',async()=>{
-   if(real){const r=await desktop<{result:string;outbound:string;reason:string;id:string}>('test-route',q);diagnosis.value=r.result+'  →  '+r.outbound;trace.value=[r.reason,r.id?'连接 '+r.id:''].filter(Boolean).join(' · ');await poll()}
+ await run(real?'经本地 SOCKS 测试 HTTPS':'预演已保存规则',async()=>{
+   if(real){const r=await desktop<{result:string;outbound:string;reason:string;id:string}>('test-route',q);diagnosis.value='本地 SOCKS：'+r.result+'  →  '+r.outbound;trace.value=[r.reason,r.id?'连接 '+r.id:''].filter(Boolean).join(' · ');await poll()}
    else{const r=await desktop<{outbound:string;reason:string;steps:string[];geo:string;policy:string}>('diagnose',q);diagnosis.value=r.reason+'  →  '+r.outbound;trace.value=[...r.steps,'策略 '+r.policy+'  ·  Geo '+shortVersion(r.geo)].join('\n')}
  })
 }
-function connection(action:string){void run('更新连接状态',async()=>{await desktop(action,{id:selectedNode.value});await poll()})}
+function connection(action:string) {
+ if ((action==='start'||action==='start-tun')&&!chosen.value) {
+   tab.value='节点';tell('请先添加并选择桌面节点。',true);return
+ }
+ void run('更新连接状态',async()=>{
+   let cancelled=false
+   try{await desktop(action,{id:selectedNode.value})}
+   catch(e){cancelled=e instanceof DesktopElevationCancelled;throw e}
+   finally{if(cancelled)void poll();else await poll()}
+ })
+}
 </script>
 
 <template>
 <div class="win desktop-management">
   <TitleBar title="SGFG" subtitle="桌面管理" show-min show-max @close="Window.Close()" />
   <header class="manage-head">
-    <button class="btn plain sm back" @click="$emit('back')"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m10 4-4 4 4 4"/></svg>主界面</button>
+    <button v-if="props.showBack" class="btn plain sm back" @click="$emit('back')"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m10 4-4 4 4 4"/></svg>主界面</button>
     <h1>桌面管理</h1>
     <span class="pill state" :class="liveClass"><i class="status-dot" :class="{on:state.active,bad:state.guard==='LOCKED'}"></i>{{live}}</span>
   </header>
   <div class="manage-layout">
     <nav aria-label="桌面管理分区">
-      <button v-for="name in sections" :key="name" :class="{selected:tab===name}" :aria-current="tab===name?'page':undefined" @click="tab=name">
+      <button v-for="name in sections" :key="name" :class="{selected:tab===name}" :aria-label="name" :aria-current="tab===name?'page':undefined" @click="tab=name">
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path :d="icons[name]"/></svg>
         <span>{{name}}</span><i v-if="name==='规则'&&dirty" class="dirty" aria-label="未保存"></i>
       </button>
@@ -135,6 +149,8 @@ function connection(action:string){void run('更新连接状态',async()=>{await
       <div class="heading"><h2>连接</h2></div>
       <div class="facts"><div><small>当前连接</small><strong>{{live}}</strong></div><div><small>守护服务</small><strong :class="{bad:state.guard==='LOCKED'}">{{guardText[state.guard||'']||'读取中'}}</strong></div><div><small>本机代理</small><code>127.0.0.1:17888</code></div><div><small>运行中的规则 / Geo</small><code>{{state.active ? (state.policyVersion?.split('/').map(shortVersion).join(' / ')||'读取中') : '—'}}</code></div></div>
       <p v-if="state.policyError" class="callout bad">{{state.policyError}}</p>
+      <p v-if="state.phase === 'error' && state.error" class="callout bad" role="alert">{{state.error}}</p>
+      <p v-if="summary && !summary.nodes.items.length" class="callout">尚未配置桌面节点。请先去<button class="btn plain sm" @click="tab='节点'">节点</button>添加。</p>
       <div class="panel">
         <div class="actions"><label class="inline">节点<select class="field" aria-label="连接节点" v-model="selectedNode"><option v-for="n in summary?.nodes.items" :key="n.id">{{n.id}}</option></select></label><button class="btn sm" :disabled="state.active" @click="connection('start')">连接本机代理</button><button class="btn soft sm" :disabled="state.active" @click="connection('start-tun')">启动受保护 TUN…</button><button class="btn danger sm" :disabled="!state.active" @click="connection('stop')">断开</button><button v-if="['LOCKED','UNAVAILABLE','OFFLINE'].includes(state.guard||'')" class="btn danger sm" @click="connection('recover')">恢复网络…</button></div>
       </div>
@@ -152,16 +168,17 @@ function connection(action:string){void run('更新连接状态',async()=>{await
     </div>
     <div v-else-if="tab==='节点'" key="nodes" class="pane">
       <div class="heading"><h2>节点</h2><span class="pill">OMHY · Mariner / BBR</span></div>
-      <div class="table-wrap"><table><thead><tr><th>节点</th><th>服务器</th><th>端口</th><th>TLS 域名</th></tr></thead><tbody><tr v-for="n in summary?.nodes.items" :key="n.id" :class="{picked:n.id===selectedNode}" tabindex="0" @click="selectedNode=n.id" @keydown.enter="selectedNode=n.id" @dblclick="editNode(n)"><td><b>{{n.id}}</b><small v-if="state.active&&state.node===n.id" class="tag ok">已连接</small><small v-else-if="n.id===summary?.nodes.default" class="tag">默认</small></td><td class="val">{{n.server}}</td><td class="num">{{n.port}}</td><td class="val">{{n.sni}}</td></tr></tbody></table></div>
+      <div class="table-wrap nodes-table"><table><thead><tr><th>节点</th><th>服务器</th><th>端口</th><th>TLS 域名</th></tr></thead><tbody><tr v-for="n in summary?.nodes.items" :key="n.id" :class="{picked:n.id===selectedNode}" tabindex="0" @click="selectedNode=n.id" @keydown.enter="selectedNode=n.id" @dblclick="editNode(n)"><td><b>{{n.id}}</b><small v-if="state.active&&state.node===n.id" class="tag ok">已连接</small><small v-else-if="n.id===summary?.nodes.default" class="tag">默认</small></td><td class="val">{{n.server}}</td><td class="num">{{n.port}}</td><td class="val">{{n.sni}}</td></tr></tbody></table></div>
       <div class="actions"><button class="btn sm" :disabled="!chosen" @click="run('选用节点 '+selectedNode,async()=>{await desktop('select-node',{id:selectedNode});await poll()},true)">选用节点</button><button class="btn soft sm" @click="editNode()">新增</button><button class="btn plain sm" :disabled="!chosen" @click="editNode(chosen)">编辑</button><button class="btn plain sm" :disabled="!chosen" @click="testNode">测试节点</button><button class="btn danger sm" :disabled="!chosen" @click="confirmDo('删除节点 '+selectedNode+'？',()=>void run('删除节点',()=>desktop('node-delete',{id:selectedNode,revision:summary?.nodes.revision}),true))">删除</button></div>
       <Transition name="pop"><div v-if="probeResults[selectedNode]" class="facts probe"><div v-for="[k,v] in [['handshake','节点握手'],['https','HTTPS'],['udp','UDP DNS'],['ipv6','IPv6 HTTPS']]" :key="k"><small>{{v}}</small><strong>{{probeResults[selectedNode][k]}}</strong></div></div></Transition>
     </div>
     <div v-else-if="tab==='分流诊断'" key="diag" class="pane">
       <div class="heading"><h2>分流诊断</h2></div>
-      <form class="panel diag" @submit.prevent="inspect(false)"><label class="field-label">域名或 IP<input class="field" v-model.trim="input.target" required placeholder="例如 223.5.5.5" /></label><label class="field-label">进程路径（可选）<input class="field" v-model="input.process" placeholder="例如 chrome.exe"/></label><label class="field-label">指定解析结果（可选）<input class="field" v-model="input.ips" placeholder="多个地址用逗号分隔"/></label><label class="check-row tun-check"><input type="checkbox" v-model="input.tun"/>预演受保护 TUN 策略</label><div class="actions"><button class="btn sm" type="submit">预演已保存规则</button><button class="btn soft sm" type="button" :disabled="!state.active" @click="inspect(true)">用当前连接实测 HTTPS</button></div></form>
+      <form class="panel diag" @submit.prevent="inspect(false)"><label class="field-label">域名或 IP<input class="field" v-model.trim="input.target" required placeholder="例如 223.5.5.5" /></label><label class="field-label">进程路径（可选）<input class="field" v-model="input.process" placeholder="例如 chrome.exe"/></label><label class="field-label">指定解析结果（可选）<input class="field" v-model="input.ips" placeholder="多个地址用逗号分隔"/></label><label class="check-row tun-check"><input type="checkbox" v-model="input.tun"/>预演受保护 TUN 策略</label><div class="actions"><button class="btn sm" type="submit">预演已保存规则</button><button class="btn soft sm" type="button" :disabled="!state.active" @click="inspect(true)">经本地 SOCKS 测试 HTTPS</button></div></form>
+      <p class="meta">这个测试通过 127.0.0.1:17888 发出 HTTPS 请求。即使已启用 TUN，也不能用它确认未设置应用代理的系统流量是否经过虚拟网卡。</p>
       <Transition name="pop"><div v-if="diagnosis" :key="diagnosis" class="result" aria-live="polite"><strong>{{diagnosis}}</strong><pre>{{trace}}</pre></div></Transition>
       <div class="heading"><h3>最近真实连接</h3><button class="btn quiet sm" @click="poll">刷新</button></div><p v-if="flowErr" class="callout bad">{{flowErr}}</p>
-      <div class="table-wrap"><table><thead><tr><th>时间 / 进程</th><th>目标</th><th>命中规则</th><th>出口 / 状态</th></tr></thead><tbody><tr v-for="f in flows" :key="f.id"><td>{{f.time}}<small>{{f.process}}</small></td><td class="val">{{f.target}}</td><td class="val">{{f.rule||'—'}}</td><td><span class="act" :class="f.outbound" :title="f.outbound">{{f.outbound?actionName(f.outbound):'—'}}</span><small>{{f.result}}</small></td></tr><tr v-if="!flows.length"><td colspan="4" class="empty">当前会话尚无连接记录</td></tr></tbody></table></div>
+      <div class="table-wrap"><table><thead><tr><th>时间 / 进程</th><th>目标</th><th>命中规则</th><th>出口 / 状态</th></tr></thead><tbody><tr v-for="f in flows" :key="f.id"><td>{{f.time}}<small>{{f.process}}</small></td><td class="val">{{f.target}}</td><td class="val">{{f.rule||'—'}}</td><td><span class="act" :class="f.outbound" :title="f.outbound">{{f.outbound?actionName(f.outbound):'—'}}</span><small>{{f.result}}</small></td></tr><tr v-if="!flows.length"><td colspan="4" class="empty">{{flowErr?'无法读取当前会话的连接记录':flowReason||'当前会话尚无连接记录'}}</td></tr></tbody></table></div>
     </div>
     <div v-else key="geo" class="pane">
       <div class="heading"><h2>Geo 更新</h2></div>
@@ -174,7 +191,7 @@ function connection(action:string){void run('更新连接状态',async()=>{await
     </Transition>
     </fieldset></main>
   </div>
-  <footer :class="{error:failed,busy}" role="status"><span v-if="busy" class="spin" aria-hidden="true"></span><svg v-else-if="message&&!failed" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3.5 8.5 3 3 6-7"/></svg><span>{{message||'就绪'}}</span></footer>
+  <footer :class="{error:failed,busy}" role="status"><span v-if="busy" class="spin" aria-hidden="true"></span><svg v-else-if="notice==='success'" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3.5 8.5 3 3 6-7"/></svg><span>{{message||'就绪'}}</span></footer>
   <Transition name="fade"><div v-if="dialog" class="overlay" @keydown.esc="close" @click.self="close">
   <Transition name="pop" appear><form ref="dialogEl" class="edit-card" role="dialog" aria-modal="true" :aria-label="dialog==='rule'?'编辑规则':dialog==='node'?'编辑节点':'确认操作'" @submit.prevent="dialog==='rule'?putRule():dialog==='node'?saveNode():accept()">
     <template v-if="dialog==='rule'"><h2>{{ruleEdit.add?'新增':'编辑'}}规则</h2><label class="field-label">匹配条件<select class="field" v-model="ruleEdit.kind"><option v-for="f in fields" :key="f" :value="f">{{fieldLabels[f]}} · {{f}}</option></select></label><label class="field-label">匹配值（每行一个）<textarea class="field mono" v-model="ruleEdit.values" required rows="4"/></label><label class="field-label">动作<select class="field" v-model="ruleEdit.action"><option v-for="a in ['omhy','direct','reject','resolve']" :key="a" :value="a">{{actionName(a)}}</option></select></label></template>
@@ -233,6 +250,9 @@ function connection(action:string){void run('更新连接状态',async()=>{await
 .seg-pair{display:inline-flex;gap:2px}
 .toolbar{gap:6px}
 .table-wrap{max-height:260px}
+.nodes-table th:first-child,.nodes-table td:first-child{min-width:7em;white-space:nowrap}
+.nodes-table th:nth-child(3),.nodes-table td:nth-child(3){min-width:6.5ch;white-space:nowrap}
+.nodes-table .val{overflow-wrap:anywhere}
 .num{font-variant-numeric:tabular-nums;color:var(--muted)}
 .val{font-family:var(--font-mono);font-size:11.5px}
 .act{display:inline-block;padding:1px 7px;border-radius:6px;font-family:var(--font-mono);font-size:11px;background:var(--surface-3);color:var(--ink-2)}

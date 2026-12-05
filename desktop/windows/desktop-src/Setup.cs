@@ -17,6 +17,38 @@ using System.Web.Script.Serialization;
 using Microsoft.Win32;
 
 namespace SgfgDesktop {
+// Called only for a verified installation path. No process enumeration, termination,
+// permission changes, file creation, truncation or writes. Check current readiness,
+// not the identity of a possible lock holder (it may be an unrelated file scanner).
+internal static class SetupGuiReadiness {
+    internal static void CheckGeneration(string root,string location,Action<string> owned,Action<string,string> directChild) {
+        if(!Directory.Exists(root))return;
+        owned(root);
+        foreach(string name in new[]{"SGFG-Vue.exe","SGFG-GUI.exe"}){
+            string path=Path.Combine(root,name);directChild(path,root);
+            Check(path,location);
+        }
+    }
+    internal static void Check(string path,string location) {
+        const int maxAttempts=5;
+        for(int attempt=1;;attempt++) {
+            try {
+                using(File.Open(path,FileMode.Open,FileAccess.Write,FileShare.None)){}
+                return;
+            } catch(FileNotFoundException) {
+                return; // optional filename in older packages; never create a missing image
+            } catch(UnauthorizedAccessException e) {
+                throw new InvalidOperationException("无法访问 "+location+" 的 "+Path.GetFileName(path)+"。请正常退出 SGFG 界面后重试；若仍被拒绝，请查看安装日志。",e);
+            } catch(IOException e) {
+                int code=e.HResult&0xffff;
+                if(code!=32 && code!=33 && code!=1224)throw; // sharing, lock, or user-mapped file
+                if(attempt==maxAttempts)
+                    throw new InvalidOperationException(location+" 的 "+Path.GetFileName(path)+" 正被占用。请正常退出 SGFG 主界面和管理窗口后重试。",e);
+                Thread.Sleep(125);
+            }
+        }
+    }
+}
 internal static class Setup {
     const string Marker="SGFG desktop guard installation v1";
     const string PyHash="4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3";
@@ -195,9 +227,19 @@ internal static class Setup {
         return proof;
     }
     const string ClassicHash="76fd23af8a22c1386edfd6c4948c72d90e881ae360e431d81196d4225a9b4f57";
-    static void ClassicEntry(bool install){
+    // For an upgrade, inspect both fixed, owned desktop generations. An executable
+    // open from a rollback directory can block cleanup even if the live GUI is closed.
+    static void CheckGuiBeforeChange(bool install,string candidateDir,string previousDir){
+        SetupGuiReadiness.CheckGeneration(Desktop.Home,"当前安装目录",Owned,DirectChild);
+        SetupGuiReadiness.CheckGeneration(Rollback,"旧版回退目录",Owned,DirectChild);
+        // Reuse ClassicEntry's exact ownership/hash gates: do not interrupt an
+        // independent SGFG-NG distribution or demand exit for a no-op replacement.
+        if(install||File.Exists(Path.Combine(candidateDir,"SGFG-Vue.exe")))
+            ClassicEntry(install,candidateDir,previousDir,true);
+    }
+    static void ClassicEntry(bool install,string guiDir,string previousDir,bool preflight){
         string dir=Path.Combine(Parent,"SGFG-NG"),entry=Path.Combine(dir,"sgfg-ng.exe"),
-               backup=Path.Combine(dir,"sgfg-ng-classic.exe"),gui=Path.Combine(Desktop.Home,"SGFG-Vue.exe");
+               backup=Path.Combine(dir,"sgfg-ng-classic.exe"),gui=Path.Combine(guiDir,"SGFG-Vue.exe");
         if(!File.Exists(entry))return;
         string original=Wfp.HashFile(entry);
         if(original!=ClassicHash && !File.Exists(backup))return; // different independent distribution
@@ -206,15 +248,22 @@ internal static class Setup {
             SafeAcl(backup);
             if(Wfp.HashFile(backup)!=ClassicHash)throw new InvalidDataException("Existing classic GUI backup has changed.");
             bool current=original==Wfp.HashFile(gui);
-            if(!current && !new[]{"SGFG-GUI.exe","SGFG-Vue.exe"}.Any(n=>File.Exists(Path.Combine(Rollback,n))&&Wfp.HashFile(Path.Combine(Rollback,n))==original))
+            if(!current && !new[]{"SGFG-GUI.exe","SGFG-Vue.exe"}.Any(n=>File.Exists(Path.Combine(previousDir,n))&&Wfp.HashFile(Path.Combine(previousDir,n))==original))
                 throw new InvalidDataException("Existing GUI entry belongs to a different installation.");
-            if(!install){File.Replace(backup,entry,null);return;}
+            if(!install){
+                if(preflight){SetupGuiReadiness.Check(entry,"兼容入口");SetupGuiReadiness.Check(backup,"经典版备份");}
+                else File.Replace(backup,entry,null);
+                return;
+            }
             if(current)return;
         }
         if(!install)return;
+        if(preflight){SetupGuiReadiness.Check(entry,"兼容入口");return;}
         string tmp=Path.Combine(dir,".sgfg-entry-"+Guid.NewGuid().ToString("N")+".tmp");
+        Exception primary=null;
         try {File.Copy(gui,tmp);File.Replace(tmp,entry,File.Exists(backup)?null:backup);}
-        finally {if(File.Exists(tmp))File.Delete(tmp);}
+        catch(Exception e){primary=e;throw;}
+        finally {CleanupAfter("classic-temp",primary,delegate{if(File.Exists(tmp))File.Delete(tmp);});}
     }
     static void Install(string client){
         SafeAcl(Parent);SafeAcl(Path.GetDirectoryName(Wfp.Backend));SafeAcl(Wfp.Backend);
@@ -223,20 +272,30 @@ internal static class Setup {
         string stage=Path.Combine(Parent,"Desktop.stage-"+Guid.NewGuid().ToString("N"));
         SecureDir(stage,Parent);Stamp(stage);
         bool old=false,promoted=false,existing=false,stopped=false;
+        Exception primary=null;
+        string phase="stage-payload";
         try{
-            Stage(stage,client);QuiesceForSetup(true);CheckIdle();existing=HasService();if(existing){ServiceRunning(false);stopped=true;}
+            Stage(stage,client);
+            string previous=Directory.Exists(Desktop.Home)?Desktop.Home:Rollback;
+            phase="check-gui";CheckGuiBeforeChange(true,stage,previous);
+            phase="quiesce";QuiesceForSetup(true);CheckIdle();
+            // Close the tray launch race as far as possible without killing processes,
+            // retaining file handles across renames or weakening the directory ACL.
+            phase="recheck-gui";CheckGuiBeforeChange(true,stage,previous);
+            phase="stop-guard";existing=HasService();if(existing){ServiceRunning(false);stopped=true;}
             if(Directory.Exists(Desktop.Home)){
-                Owned(Desktop.Home);if(Directory.Exists(Rollback))DeleteOwned(Rollback);
-                DirectChild(Rollback,Parent);Directory.Move(Path.GetFullPath(Desktop.Home),Path.GetFullPath(Rollback));old=true;
+                phase="remove-old-rollback";Owned(Desktop.Home);if(Directory.Exists(Rollback))DeleteOwned(Rollback);
+                phase="backup-live";DirectChild(Rollback,Parent);Directory.Move(Path.GetFullPath(Desktop.Home),Path.GetFullPath(Rollback));old=true;
             }
-            Owned(stage);DirectChild(Desktop.Home,Parent);Directory.Move(Path.GetFullPath(stage),Path.GetFullPath(Desktop.Home));promoted=true;
+            phase="promote-stage";Owned(stage);DirectChild(Desktop.Home,Parent);Directory.Move(Path.GetFullPath(stage),Path.GetFullPath(Desktop.Home));promoted=true;
+            phase="validate-kernel";
             SetupTrace("validating staged WFP policy and scoped kernel behavior");
             var proofData=InstalledDiagnostic(false);
             SetupTrace("registering Windows service");
-            SetService(!existing);
+            phase="register-guard";SetService(!existing);
             if(!EventLog.SourceExists(Control.Service))EventLog.CreateEventSource(Control.Service,"Application");
             SetupTrace("starting the registered SCM image");
-            ServiceRunning(true);
+            phase="start-guard";ServiceRunning(true);
             bool available=false;Exception why=null;
             for(int i=0;i<12&&!available;i++){
                 try { available=Control.Ask("STATUS")=="IDLE"; }catch(Exception e){why=e;}
@@ -244,22 +303,39 @@ internal static class Setup {
             }
             if(!available)throw new InvalidOperationException("Guard service started without a verified idle policy.",why);
             SetupTrace("SCM and authenticated guard pipe passed");
-            proofData["servicePeerVerified"]=true;
+            phase="save-receipt";proofData["servicePeerVerified"]=true;
             Diagnostics.SaveReport(proofData);
             File.WriteAllText(Path.Combine(Desktop.Shared,"installed-build.txt"),Wfp.HashFile(Desktop.Exe),Encoding.ASCII);
-            ClassicEntry(true);
-        }catch{
-            if(promoted){
-                if(HasService()){if(existing)ServiceRunning(false);else DropService();}
-                DeleteOwned(Desktop.Home);
+            phase="replace-classic-entry";ClassicEntry(true,Desktop.Home,Rollback,false);
+        }catch(Exception e){
+            primary=e;
+            SetupTrace("install["+phase+"] failed: "+e);
+            try{
+                if(promoted){
+                    if(HasService()){if(existing)ServiceRunning(false);else DropService();}
+                    DeleteOwned(Desktop.Home);
+                }
+                if(old){Owned(Rollback);DirectChild(Desktop.Home,Parent);Directory.Move(Path.GetFullPath(Rollback),Path.GetFullPath(Desktop.Home));}
+                if(stopped && HasService())ServiceRunning(true);
+            }catch(Exception undo){
+                SetupTrace("rollback after install["+phase+"] failed: "+undo);
+                throw new InvalidOperationException("安装失败 ["+phase+"]: "+e.Message+"；自动回退也失败，请保留安装日志。",e);
             }
-            if(old){Owned(Rollback);DirectChild(Desktop.Home,Parent);Directory.Move(Path.GetFullPath(Rollback),Path.GetFullPath(Desktop.Home));}
-            if(stopped && HasService())ServiceRunning(true);
-            throw;
-        }finally{if(Directory.Exists(stage))DeleteOwned(stage);}
+            throw new InvalidOperationException("安装失败 ["+phase+"]: "+e.Message,e);
+        }finally{CleanupAfter("stage after install["+phase+"]",primary,delegate{if(Directory.Exists(stage))DeleteOwned(stage);});}
+    }
+    static void CleanupAfter(string location,Exception primary,Action cleanup){
+        try{cleanup();}
+        catch(Exception secondary){
+            if(primary==null)throw;
+            SetupTrace("cleanup "+location+" failed: "+secondary);
+        }
     }
     static void Remove(){
-        QuiesceForSetup(false);CheckIdle();if(File.Exists(Path.Combine(Desktop.Home,"SGFG-Vue.exe")))ClassicEntry(false);if(HasService())DropService();
+        CheckGuiBeforeChange(false,Desktop.Home,Rollback);
+        QuiesceForSetup(false);CheckIdle();CheckGuiBeforeChange(false,Desktop.Home,Rollback);
+        if(File.Exists(Path.Combine(Desktop.Home,"SGFG-Vue.exe")))ClassicEntry(false,Desktop.Home,Rollback,false);
+        if(HasService())DropService();
         if(Directory.Exists(Desktop.Home))DeleteOwned(Desktop.Home);
         if(Directory.Exists(Rollback))DeleteOwned(Rollback);
     }

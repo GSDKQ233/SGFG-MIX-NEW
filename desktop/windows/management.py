@@ -429,6 +429,37 @@ class Profile:
                     return result(rule.get("outbound", rule["action"]), "命中第 %d 条规则" % index)
         return result(policy["final"], "命中兜底规则")
 
+_INBOUND_ORIGIN = re.compile(
+    r"inbound/(?:mixed\[(apps)\]|tun\[(tun-in)\]): inbound "
+    r"(connection|packet connection|DNS connection|DNS packet(?: connection)?) from (.*)"
+)
+
+
+def _tcp_source_port(inbound, endpoint):
+    """Extract only a numeric port; never retain the peer's local IP or scope."""
+    if len(endpoint) > 128:
+        return 0
+    address, _, number = endpoint.rpartition(":")
+    if not re.fullmatch(r"[0-9]{1,5}", number):
+        return 0
+    port = int(number)
+    if not 1 <= port <= 65535:
+        return 0
+    if inbound == "apps":  # Only a loopback SOCKS client is local proxy evidence.
+        return port if address == "127.0.0.1" else 0
+    try:
+        if address.startswith("[") and address.endswith("]"):
+            host, percent, zone = address[1:-1].partition("%")
+            if percent and not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", zone):
+                return 0
+            ipaddress.IPv6Address(host)
+        else:
+            ipaddress.IPv4Address(address)
+    except ValueError:
+        return 0
+    return port
+
+
 class Connections:
     """Track redacted routing evidence by sing-box connection ID, for the current session only."""
     def __init__(self):
@@ -453,22 +484,36 @@ class Connections:
             return
         key, msg = found.groups()
         with self.lock:
-            origin = re.search(r"inbound/mixed\[apps\]: inbound connection from 127\.0\.0\.1:(\d+)", msg)
+            origin = _INBOUND_ORIGIN.fullmatch(msg)
             if origin:
-                self.origins[key] = int(origin[1])
-                if len(self.origins) > 100:
-                    self.origins.pop(next(iter(self.origins)))
+                # A new flow may reuse an ID. A DNS flow may not emit a destination
+                # at all, so later messages must not update the previous row.
+                if self.rows.pop(key, None) is not None:
+                    self.seq += 1
+                previous = self.origins.pop(key, None)
+                tag = origin[1] or origin[2]
+                port = _tcp_source_port(tag, origin[4]) if origin[3] == "connection" else 0
+                if port:
+                    # Two unpaired origins with one ID are ambiguous. Never guess.
+                    self.origins[key] = (tag, 0 if previous else port)
+                    if len(self.origins) > 100:
+                        self.origins.pop(next(iter(self.origins)))
                 return
             row = self.rows.get(key)
             inbound = re.match(r"inbound/(?:mixed\[(apps)\]|tun\[(tun-in)\]): inbound (packet )?connection to (.+)$", msg)
             if inbound:
+                tag = inbound[1] or inbound[2]
+                origin = self.origins.pop(key, None)
                 dst = inbound[4].strip()
                 if not re.fullmatch(r"[\w.:%\[\]-]{1,300}", dst):
+                    if self.rows.pop(key, None) is not None:
+                        self.seq += 1
                     return
                 row = self.rows[key] = {"id": key, "time": time.strftime("%H:%M:%S"), "seenMonoNs": time.monotonic_ns(),
-                                         "inbound": inbound[1] or inbound[2], "network": "udp" if inbound[3] else "tcp",
+                                         "inbound": tag, "network": "udp" if inbound[3] else "tcp",
                                          "target": dst, "process": "",
-                                         "sourcePort": self.origins.pop(key, 0), "rule": "", "outbound": "", "result": "已接入"}
+                                         "sourcePort": origin[1] if origin and origin[0] == tag and not inbound[3] else 0,
+                                         "rule": "", "outbound": "", "result": "已接入"}
                 while len(self.rows) > 45:
                     self.rows.pop(next(iter(self.rows)))
             elif row is None:

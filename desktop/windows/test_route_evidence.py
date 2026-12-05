@@ -62,6 +62,92 @@ class EvidenceTests(unittest.TestCase):
         log("router: match[3] process_name=app.exe => route(omhy)")
         log("outbound/socks[omhy]: outbound connection to " + target)
 
+    def emit(self, ident, message):
+        self.trace.accept("INFO[0049] [%s 1ms] %s" % (ident, message))
+
+    def test_real_tun_tcp_shapes_publish_only_numeric_source_port(self):
+        # sing-box's NewConnectionEx emits two messages on one context ID.
+        tun = "inbound/tun[tun-in]: inbound connection "
+        for index, (src, port, dst) in enumerate((
+            ("192.0.2.18", 50121, "198.51.100.10:443"),
+            ("[2001:db8::23]", 50122, "[2001:db8::99]:443"),
+            ("[fe80::ab%7]", 65535, "app.example:443"),
+        )):
+            self.emit(index, tun + "from %s:%d" % (src, port))
+            self.assertNotIn(src.strip("[]"), repr(self.trace.origins))
+            self.emit(index, tun + "to " + dst)
+            self.emit(index, "outbound/socks[omhy]: outbound connection to " + dst)
+            mg.publish_connections(self.sg, self.state, self.trace, -1)
+            snapshot = mg.read_connections(self.sg, self.state)
+            row = snapshot["rows"][0]
+            self.assertEqual((row["id"], row["inbound"], row["network"], row["sourcePort"], row["outbound"]),
+                             (str(index), "tun-in", "tcp", port, "omhy"))
+            self.assertIs(type(row["sourcePort"]), int)
+            self.assertNotIn(src.strip("[]"), repr(snapshot))
+
+    def test_interleaved_origins_are_matched_by_id_and_inbound_once(self):
+        tun, app = "inbound/tun[tun-in]: inbound connection ", "inbound/mixed[apps]: inbound connection "
+        self.emit(10, tun + "from 192.0.2.1:51001")
+        self.emit(11, app + "from 127.0.0.1:51002")
+        self.emit(11, app + "to app.example:443")
+        self.emit(10, tun + "to tun.example:443")
+        self.assertEqual({r["id"]: r["sourcePort"] for r in self.trace.snapshot()[1]}, {"10":51001, "11":51002})
+        for ident, source, dest in ((12, app + "from 127.0.0.1:50123", tun),
+                                     (13, tun + "from 192.0.2.1:50124", app)):
+            self.emit(ident, source)
+            self.emit(ident, dest + "to app.example:443")
+            self.assertEqual(self.trace.rows[str(ident)]["sourcePort"], 0)
+        self.emit(10, tun + "to another.example:443")
+        self.assertEqual(self.trace.rows["10"]["sourcePort"], 0)
+
+    def test_udp_and_dns_never_carry_tcp_port_or_mutate_a_reused_row(self):
+        tun = "inbound/tun[tun-in]: inbound "
+        for kind in ("packet connection", "DNS connection", "DNS packet connection", "DNS packet"):
+            with self.subTest(kind=kind):
+                self.emit(19, tun + "connection from 192.0.2.1:50301")
+                self.emit(19, tun + kind + " from 192.0.2.1:50302")
+                self.emit(19, tun + "connection to app.example:443")
+                self.assertEqual(self.trace.rows["19"]["sourcePort"], 0)
+        self.emit(20, tun + "connection from 192.0.2.1:50303")
+        self.emit(20, tun + "packet connection to app.example:443")
+        row = self.trace.rows["20"]
+        self.assertEqual((row["network"], row["sourcePort"]), ("udp", 0))
+        self.emit(20, tun + "DNS connection from 192.0.2.1:50304")
+        self.emit(20, "outbound/direct[direct]: outbound connection to app.example:443")
+        self.assertNotIn("20", self.trace.rows)
+
+    def test_invalid_endpoints_and_nonlocal_proxy_are_not_source_evidence(self):
+        for source in ("192.0.2.999:10", "resolver.example:10", "[192.0.2.1]:10",
+                       "2001:db8::1:10", "[not-ip]:10", "[2001:db8::abcd%]:10", "[::1%a b]:10",
+                       "192.0.2.1:0", "192.0.2.1:65536", "192.0.2.1:+10", "192.0.2.1:１２",
+                       "192.0.2.1:10 trailing", "192.0.2.1:" + "9" * 5000):
+            with self.subTest(source=source[:60]):
+                self.emit(30, "inbound/tun[tun-in]: inbound connection from " + source)
+                self.emit(30, "inbound/tun[tun-in]: inbound connection to app.example:443")
+                self.assertEqual(self.trace.rows["30"]["sourcePort"], 0)
+        self.emit(31, "inbound/mixed[apps]: inbound connection from 192.0.2.1:50031")
+        self.emit(31, "inbound/mixed[apps]: inbound connection to app.example:443")
+        self.assertEqual(self.trace.rows["31"]["sourcePort"], 0)
+
+    def test_stale_pending_origins_do_not_survive_invalid_target_collision_or_configure(self):
+        tun = "inbound/tun[tun-in]: inbound connection "
+        self.emit(70, tun + "from 192.0.2.1:50070")
+        self.emit(70, tun + "to invalid target")
+        self.emit(70, tun + "to app.example:443")
+        self.assertEqual(self.trace.rows["70"]["sourcePort"], 0)
+        self.emit(71, tun + "from 192.0.2.1:50071")
+        self.emit(71, tun + "from 192.0.2.1:50072")
+        self.emit(71, tun + "to app.example:443")
+        self.assertEqual(self.trace.rows["71"]["sourcePort"], 0)
+        for ident in range(120):
+            self.emit(ident, tun + "from 192.0.2.1:50300")
+        self.assertLessEqual(len(self.trace.origins), 100)
+        self.emit(0, tun + "to app.example:443")
+        self.assertEqual(self.trace.rows["0"]["sourcePort"], 0)
+        self.trace.configure({"route":{"rules":[]}}, True)
+        self.emit(119, tun + "to app.example:443")
+        self.assertEqual(self.trace.rows["119"]["sourcePort"], 0)
+
     def test_tun_stores_only_user_envelope_under_protected_root_and_reuses_sequence(self):
         self.collect()
         seq = mg.publish_connections(self.sg, self.state, self.trace, -1)

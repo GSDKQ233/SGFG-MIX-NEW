@@ -114,6 +114,15 @@ def read_node(label):
     return selected, nodes["nodes"][selected]
 
 
+def required_tag(items, tag):
+    """Return a reserved profile role, never an array position or an ambiguous match."""
+    matches = ([item for item in items if isinstance(item, dict) and item.get("tag") == tag]
+               if isinstance(items, list) else [])
+    if len(matches) != 1:
+        raise ValueError(f"配置中必须有且只有一个 {tag} 标签。")
+    return matches[0]
+
+
 def _tun_tags(items):
     if not isinstance(items, list):
         raise ValueError("受保护 TUN 需要具名的 DNS 服务器和出口。")
@@ -209,12 +218,13 @@ def make_configs(node, network, tun, bridge_key, metadata=None):
         config["inbounds"].append(overlay["inbound"])
         config["route"]["rules"][:0] = overlay["rules"]
         _protect_tun_dns(config, network)
-    bridge = next(x for x in config["outbounds"] if x["tag"] == "omhy")
+    bridge = required_tag(config.get("outbounds"), "omhy")
     bridge.update(username="sgfg", password=bridge_key)
     for item in config["outbounds"]:
         if item["type"] == "direct":
             item["bind_interface"] = network["name"]
-    bootstrap = next(x for x in config["dns"]["servers"] if x["tag"] == "bootstrap")
+    dns = config.get("dns")
+    bootstrap = required_tag(dns.get("servers") if isinstance(dns, dict) else None, "bootstrap")
     bootstrap.update(server=network["dns"], bind_interface=network["name"])
     config["route"]["rules"].insert(0, {
         "inbound": ["node-wire"], "action": "route", "outbound": "node-physical",

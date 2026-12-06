@@ -5,6 +5,7 @@ import TitleBar from '../components/TitleBar.vue'
 import CandyToggle from '../components/CandyToggle.vue'
 import { desktop, DesktopElevationCancelled, fields, fieldLabels, ruleField, ruleValues, shortVersion, dateValue } from '../desktopBridge'
 import type { Summary, Rule, Preferences, Node } from '../desktopBridge'
+import { createNodeProbeResults } from '../nodeProbeResults'
 import { desktopStatus, desktopSnapshot as state, desktopVisible as visible } from '../desktopStatus'
 
 const props=defineProps<{active:boolean; showBack:boolean}>()
@@ -29,7 +30,8 @@ const geoEdit=ref({auto:true,hours:24,source:'auto'})
 const sources=[['auto','自动择源'],['github-api','优先 GitHub API'],['github-raw','优先 GitHub Raw'],['jsdelivr','优先 jsDelivr CDN']]
 const actionName=(a:string)=>({omhy:'代理',route:'代理',direct:'直连',reject:'拒绝',block:'拒绝',resolve:'经节点解析'}[a]||a)
 const sourceName=(s:string)=>({'github-api':'GitHub API','github-raw':'GitHub Raw','jsdelivr':'jsDelivr CDN'}[s.trim()]||s)
-const probeResults=ref<Record<string,Record<string,string>>>({})
+const probes=createNodeProbeResults()
+const selectedProbe=computed(()=>probes.reports.get(selectedNode.value))
 const input=ref({target:'',process:'',ips:'',tun:false}), diagnosis=ref(''), trace=ref('')
 type Flow={id:string;time:string;process:string;target:string;rule:string;outbound:string;result:string}
 const flows=ref<Flow[]>([])
@@ -52,6 +54,7 @@ const liveClass=computed(()=>visible.value.tone==='fault'?'bad':visible.value.to
 function tell(text:string,bad=false){message.value=text;notice.value=bad?'error':'info'}
 async function refresh(force=false){
  const data=await desktop<Summary>('summary')
+ probes.observe(data.nodes.revision)
  summary.value=data
  if(force||!dirty.value){rules.value=structuredClone(data.policy.rules);final.value=data.policy.final;revision.value=data.revision;dirty.value=false;sel.value=-1}
  if(!data.nodes.items.some(n=>n.id===selectedNode.value))selectedNode.value=data.nodes.default
@@ -103,10 +106,19 @@ async function saveNode(){
  const n=nodeEdit.value,id=n.id.trim().toUpperCase()
  if(!/^[A-Z0-9][A-Z0-9_-]{0,23}$/.test(id)||!n.server.trim()||!Number.isInteger(Number(n.port))||Number(n.port)<1||Number(n.port)>65535){tell('请填写服务器；节点名称只能用字母、数字、- 和 _，端口在 1 到 65535 之间',true);return}
  if(n.add&&summary.value?.nodes.items.some(x=>x.id===id)){tell('这个节点名称已经有了',true);return}
- const result=await run('保存节点',()=>desktop('node-save',{...n,id,revision:summary.value?.nodes.revision}),true)
- if(result){selectedNode.value=id;close()}
+ await run('保存节点',async()=>{await changeNode('node-save',{...n,id});selectedNode.value=id;close()})
 }
-function testNode(){const id=selectedNode.value;void run('测试节点 '+id,async()=>{probeResults.value[id]=await desktop<Record<string,string>>('node-test',{id})})}
+async function changeNode(action:'node-save'|'node-delete', data:{id:string}) {
+ // Called inside run(), after its busy check. A write can commit before a later
+ // read fails. Drop ambiguous results first; use the mutation's own node list.
+ probes.invalidate(data.id)
+ const nodes=await desktop<Summary['nodes']>(action,{...data,revision:summary.value?.nodes.revision})
+ probes.observe(nodes.revision)
+ if(summary.value)summary.value.nodes=nodes
+ if(!nodes.items.some(n=>n.id===selectedNode.value))selectedNode.value=nodes.default
+}
+function deleteNode(){const id=selectedNode.value;confirmDo('删除节点 '+id+'？',()=>void run('删除节点',()=>changeNode('node-delete',{id})))}
+function testNode(){const id=selectedNode.value;void run('测试节点 '+id,()=>probes.test(id,()=>desktop<Record<string,string>>('node-test',{id})))}
 async function inspect(real:boolean){
  const q={...input.value};if(!q.target.trim()){tell('请填写域名或 IP',true);return}
  await run(real?'经本地 SOCKS 测试 HTTPS':'预演已保存规则',async()=>{
@@ -191,8 +203,9 @@ function connection(action:string) {
     <div v-else-if="tab==='节点'" key="nodes" class="pane">
       <div class="heading"><h2>节点</h2><span class="pill">OMHY · Mariner / BBR</span></div>
       <div class="table-wrap nodes-table"><table><thead><tr><th>节点</th><th>服务器</th><th>端口</th><th>TLS 域名</th></tr></thead><tbody><tr v-for="n in summary?.nodes.items" :key="n.id" :class="{picked:n.id===selectedNode}" tabindex="0" @click="selectedNode=n.id" @keydown.enter="selectedNode=n.id" @dblclick="editNode(n)"><td><b>{{n.id}}</b><small v-if="visible.tone==='online'&&visible.node===n.id" class="tag ok">已连接</small><small v-else-if="n.id===summary?.nodes.default" class="tag">默认</small></td><td class="val">{{n.server}}</td><td class="num">{{n.port}}</td><td class="val">{{n.sni}}</td></tr></tbody></table></div>
-      <div class="actions"><button class="btn sm" :disabled="!chosen||!visible.canSelectNode" @click="run('选用节点 '+selectedNode,async()=>{await desktop('select-node',{id:selectedNode});await poll()},true)">选用节点</button><button class="btn soft sm" @click="editNode()">新增</button><button class="btn plain sm" :disabled="!chosen" @click="editNode(chosen)">编辑</button><button class="btn plain sm" :disabled="!chosen" @click="testNode">测试节点</button><button class="btn danger sm" :disabled="!chosen" @click="confirmDo('删除节点 '+selectedNode+'？',()=>void run('删除节点',()=>desktop('node-delete',{id:selectedNode,revision:summary?.nodes.revision}),true))">删除</button></div>
-      <Transition name="pop"><div v-if="probeResults[selectedNode]" class="facts probe"><div v-for="[k,v] in [['handshake','节点握手'],['https','HTTPS'],['udp','UDP DNS'],['ipv6','IPv6 HTTPS']]" :key="k"><small>{{v}}</small><strong>{{probeResults[selectedNode][k]}}</strong></div></div></Transition>
+      <div class="actions"><button class="btn sm" :disabled="!chosen||!visible.canSelectNode" @click="run('选用节点 '+selectedNode,async()=>{await desktop('select-node',{id:selectedNode});await poll()},true)">选用节点</button><button class="btn soft sm" @click="editNode()">新增</button><button class="btn plain sm" :disabled="!chosen" @click="editNode(chosen)">编辑</button><button class="btn plain sm" :disabled="!chosen" @click="testNode">测试节点</button><button class="btn danger sm" :disabled="!chosen" @click="deleteNode">删除</button></div>
+      <p v-if="selectedProbe" class="meta">上次独立节点检测（非 TUN）；握手成功不代表各项转发均可用。</p>
+      <Transition name="pop"><div v-if="selectedProbe" class="facts probe"><div v-for="[k,v] in [['handshake','节点握手'],['https','HTTPS'],['udp','UDP DNS'],['ipv6','IPv6 HTTPS']]" :key="k"><small>{{v}}</small><strong>{{selectedProbe[k]}}</strong></div></div></Transition>
     </div>
     <div v-else-if="tab==='分流诊断'" key="diag" class="pane">
       <div class="heading"><h2>分流诊断</h2></div>

@@ -103,6 +103,34 @@ def udp(port, key):
             return "收到匹配的 DNS 应答"
 
 
+def probe_routing(sg, generated, port):
+    """Keep only the local node transport, not application listeners or DNS routing."""
+    listener = sg.required_tag(generated["inbounds"], "node-wire")
+    physical = sg.required_tag(generated["outbounds"], "node-physical")
+    dns = generated["dns"]
+    bootstrap = sg.required_tag(dns["servers"], "bootstrap")
+    resolver = physical.get("domain_resolver")
+    resolver = resolver.get("server") if isinstance(resolver, dict) else resolver
+    if (physical.get("type") != "direct" or physical.get("detour") or resolver not in (None, "", "bootstrap")
+            or bootstrap.get("detour") or bootstrap.get("domain_resolver") not in (None, "")):
+        raise ValueError("独立节点检测需要独立的 node-physical 出口和 bootstrap 解析器。")
+    # make_configs prepends this node-specific wire rule; application policy
+    # rules and any DNS rules depending on removed servers/rule sets do not
+    # belong in the separate diagnostic process.
+    wire_rule = generated["route"]["rules"][0]
+    probe_dns = dict(dns, servers=[bootstrap], final="bootstrap")
+    probe_dns.pop("rules", None)
+    return {
+        # Keep the profile's trust store for an encrypted bootstrap, but never
+        # start unrelated experimental listeners, services or time sync.
+        **({"certificate": generated["certificate"]} if "certificate" in generated else {}),
+        "inbounds": [dict(listener, listen_port=port)],
+        "outbounds": [physical],
+        "route": {"rules": [wire_rule], "final": "node-physical"},
+        "dns": probe_dns,
+    }
+
+
 def probe(sg, label):
     if sg.guard.status() not in ("IDLE", "OFFLINE"):
         raise RuntimeError("独立节点检测需要 SGFG 守护处于空闲状态。")
@@ -118,11 +146,7 @@ def probe(sg, label):
             s.bind(("127.0.0.1", 0))
             return s.getsockname()[1]
     port, wire = free(socket.SOCK_STREAM), free(socket.SOCK_DGRAM)
-    c["inbounds"] = [dict(c["inbounds"][-1], listen_port=wire)]
-    c["outbounds"] = [x for x in c["outbounds"] if x["tag"] == "node-physical"]
-    c["route"] = {"rules": c["route"]["rules"][:1], "final": "node-physical"}
-    c["dns"]["servers"] = [c["dns"]["servers"][0]]
-    c["dns"]["final"] = "bootstrap"
+    c = probe_routing(sg, c, wire)
     t["server"] = "127.0.0.1:%d" % wire
     t["socks5"]["listen"] = "127.0.0.1:%d" % port
     sg.check_config(json.dumps(c).encode())
@@ -152,8 +176,14 @@ def probe(sg, label):
         start = time.monotonic()
         sg.send_config_pipe(pipe, core, json.dumps(t).encode())
         while not ready.wait(.15):
-            if core.poll() is not None or sing.poll() is not None or time.monotonic() - start > 20:
-                report["handshake"] = "认证失败或超时"
+            if sing.poll() is not None:
+                report["handshake"] = "未确认握手：本地路由进程已退出"
+                return report
+            if core.poll() is not None:
+                report["handshake"] = "未确认握手：本地 OMHY 进程已退出"
+                return report
+            if time.monotonic() - start > 20:
+                report["handshake"] = "未确认握手：等待超时"
                 return report
         report["handshake"] = "%d ms" % ((time.monotonic() - start) * 1000)
         def attempt(fn, *args):

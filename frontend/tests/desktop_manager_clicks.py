@@ -23,7 +23,9 @@ def clicks(dist):
     state = {"active": False, "guard": "IDLE", "node": "C", "mode": "tun", "phase": "stopped",
              "authenticated": False, "session": "1" * 32, "generation": "2" * 32}
     cancelled, calls, held, faults = set(), [], [], []
-    held_stop = []
+    held_stop, held_probe = [], []
+    probe_mode = "success"
+    reject_summary = False
     hold_status = False
     hold_stop = False
     serial = 0
@@ -52,6 +54,22 @@ def clicks(dist):
         assert req["methodID"] == 2574230763, req["methodID"]
         action, data = req["args"][0], json.loads(req["args"][1])
         calls.append((action, data))
+        if action == "summary" and reject_summary:
+            return route.fulfill(status=500, json={"kind": "RuntimeError", "message": "summary unavailable"})
+        if action == "node-test":
+            assert data["id"] in {n["id"] for n in registry["items"]}
+            if probe_mode == "hold":
+                held_probe.append(route)
+                return
+            return reply(route, {"handshake": "8 ms", "https": "HTTP 200",
+                                 "udp": "收到匹配的 DNS 应答", "ipv6": "目标不可达"})
+        if action in ("node-save", "node-delete"):
+            assert data["revision"] == registry["revision"]
+            registry["items"] = [n for n in registry["items"] if n["id"] != data["id"]]
+            if action == "node-save":
+                registry["items"].append({k: data[k] for k in ("id", "server", "port", "sni")})
+            registry["revision"] += "+"
+            return reply(route, registry)
         if action == "status" and hold_status:
             # The cancel prompt should not wait for a slow status refresh.
             hold_status = False
@@ -242,8 +260,60 @@ def clicks(dist):
                 # Single text line in actual layout, not just the presence of a CSS class.
                 assert el.evaluate("""el => {const r=new Range();r.selectNodeContents(el);
                                        return r.getClientRects().length === 1}""")
+            # Test the production Vue controls with a fake management transport; no real node.
+            def pick(node):
+                page.locator(".nodes-table tbody tr").filter(has=page.get_by_text(node, exact=True)).click()
+
+            pick("B")
+            button("测试节点").click()
+            card = page.locator(".facts.probe")
+            expect(card).to_contain_text("HTTP 200")
+            pick("A")
+            probe_mode = "hold"
+            button("测试节点").click()
+            expect(button("测试节点")).to_be_disabled()
+            # A busy click cannot erase B's existing record or produce a second probe.
+            pick("B")
+            expect(card).to_contain_text("HTTP 200")
+            count = sum(a == "node-test" for a, _ in calls)
+            button("测试节点").evaluate("e => e.click()")
+            assert sum(a == "node-test" for a, _ in calls) == count
+            held_probe.pop().fulfill(status=500, json={"kind":"RuntimeError","message":"guard busy"})
+            expect(footer).to_have_text("guard busy")
+            expect(card).to_contain_text("HTTP 200")
+            button("测试节点").click()
+            expect(card).to_have_count(0)
+            held_probe.pop().fulfill(status=500, json={"kind":"RuntimeError","message":"guard busy"})
+            expect(footer).to_have_text("guard busy")
+            expect(card).to_have_count(0)
+            probe_mode = "success"
+            button("测试节点").click()
+            expect(card).to_contain_text("HTTP 200")
+
+            # The backend confirms writes with a new public node list even if a
+            # subsequent global refresh would fail. Never show the old result.
+            reject_summary = True
+            button("编辑").click()
+            dialog = page.get_by_role("dialog")
+            dialog.get_by_label("认证密码",exact=True).fill("fixture-edit")
+            dialog.get_by_role("button",name="保存节点").click()
+            expect(dialog).to_have_count(0)
+            expect(card).to_have_count(0)
+            button("测试节点").click()
+            expect(card).to_contain_text("HTTP 200")
+            button("删除").click()
+            dialog.get_by_role("button",name="确认",exact=True).click()
+            expect(page.locator(".nodes-table tbody tr")).to_have_count(2)
+            button("新增").click()
+            for name, value in [("节点名称","B"),("服务器","new-b.example"),("认证密码","fixture"),
+                                ("Mariner 密码","fixture")]:
+                dialog.get_by_label(name,exact=True).fill(value)
+            dialog.get_by_role("button",name="保存节点").click()
+            expect(page.locator(".nodes-table tbody tr")).to_have_count(3)
+            expect(page.locator(".nodes-table tr.picked")).to_contain_text("new-b.example")
+            expect(card).to_have_count(0)
             assert not faults, faults
-            print("OK: cancel/start/retry/stop/recover/sync, protected Stop with stale and new local B errors, Unicode error, SOCKS/empty evidence, narrow three-node table")
+            print("OK: cancel/start/retry/stop/recover/sync, protected Stop with stale and new local B errors, Unicode error, SOCKS/empty evidence, narrow three-node table; node retest failure, busy click, edit and same-ID recreation")
         finally:
             browser.close()
 

@@ -5,6 +5,7 @@ import collections
 import ctypes
 from ctypes import wintypes as wt
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -113,6 +114,87 @@ def read_node(label):
     return selected, nodes["nodes"][selected]
 
 
+def _tun_tags(items):
+    if not isinstance(items, list):
+        raise ValueError("受保护 TUN 需要具名的 DNS 服务器和出口。")
+    tags = {}
+    for item in items:
+        tag = item.get("tag") if isinstance(item, dict) else None
+        if not isinstance(tag, str) or not tag or tag in tags:
+            raise ValueError("受保护 TUN 的 DNS 或出口标签缺失或重复。")
+        tags[tag] = item
+    return tags
+
+
+def _other_tag(value, allowed):
+    return value not in (None, "") and (not isinstance(value, str) or value not in allowed)
+
+
+def _tun_resolver(options, key, target, protected):
+    # sing-box accepts a tag or an object. Keep e.g. the address family and cache options.
+    old = options.get(key)
+    tag = old.get("server") if isinstance(old, dict) else old
+    if _other_tag(tag, protected | {"bootstrap"}):
+        raise ValueError("受保护 TUN 的域名解析器不受支持；请检查 sing-box.json。")
+    if target != "bootstrap" and tag in protected:
+        return  # Keep an explicitly selected, independently protected resolver.
+    if isinstance(old, dict):
+        old["server"] = target
+    else:
+        options[key] = target
+
+
+def _protect_tun_dns(config, network):
+    """Separate user lookups from the physical lookup needed to bring OMHY up."""
+    dns, route = config["dns"], config["route"]
+    servers, out = _tun_tags(dns.get("servers")), _tun_tags(config.get("outbounds"))
+    bridge, wire, bootstrap = out.get("omhy", {}), out.get("node-physical", {}), servers.get("bootstrap", {})
+    if (bridge.get("type") != "socks" or bridge.get("server") != "127.0.0.1" or
+            bridge.get("server_port") != BACK or bridge.get("version", "5") not in ("", "5") or bridge.get("detour")):
+        raise ValueError("受保护 TUN 的 omhy 必须连接到本机的 SOCKS5 桥。")
+    if (wire.get("type") != "direct" or wire.get("detour") or bootstrap.get("type") != "udp"
+            or bootstrap.get("detour") or bootstrap.get("domain_resolver") not in (None, "")):
+        raise ValueError("受保护 TUN 缺少独立的 node-physical / bootstrap 节点引导通道。")
+    if not isinstance(network.get("name"), str) or not network["name"].strip():
+        raise ValueError("受保护 TUN 需要可绑定的物理网络接口。")
+    try:
+        ipaddress.IPv4Address(str(network.get("dns")))
+    except ValueError:
+        raise ValueError("受保护 TUN 需要物理接口的 IPv4 DNS 地址。") from None
+
+    # In 1.14.7, DoH with a SOCKS5 detour and no domain_resolver sends even a DoH
+    # hostname to the remote peer. An explicit local lookup could recurse or go clear.
+    protected = {tag for tag, server in servers.items()
+                 if server.get("type") == "https" and server.get("detour") == "omhy"
+                 and isinstance(server.get("server"), str) and server["server"].strip()
+                 and server.get("domain_resolver") in (None, "") and isinstance(server.get("tls", {}), dict)
+                 and not server.get("tls", {}).get("insecure")}
+    final = dns.get("final")
+    if not isinstance(final, str) or final not in protected:
+        raise ValueError("受保护 TUN 的 dns.final 必须选择经 omhy 的可信 HTTPS DNS，不能使用物理 DNS 或循环解析。")
+    ordinary = {tag for tag, item in out.items() if item.get("type") == "direct" and tag != "node-physical"}
+    ordinary.add("omhy")
+    if not isinstance(route.get("final"), str) or route["final"] not in ordinary:
+        raise ValueError("受保护 TUN 的默认出口不能使用节点引导通道或未知出口。")
+    # Validate the editable rules *before* adding our sole node-wire -> node-physical rule.
+    for rule in route["rules"]:
+        if (not isinstance(rule, dict) or rule.get("action") == "bypass" or _other_tag(rule.get("outbound"), ordinary)
+                or (rule.get("action") == "resolve" and _other_tag(rule.get("server"), protected))):
+            raise ValueError("受保护 TUN 的分流规则不能绕过受保护 DNS 或使用节点引导出口。")
+    dns_rules = dns.get("rules", [])
+    if not isinstance(dns_rules, list) or any(
+            not isinstance(rule, dict) or _other_tag(rule.get("server"), protected) for rule in dns_rules):
+        raise ValueError("受保护 TUN 的 DNS 规则不能将用户查询发往物理或未受保护的解析器。")
+
+    # dns.final alone does NOT govern a direct outbound's explicit domain_resolver.
+    _tun_resolver(route, "default_domain_resolver", final, protected)
+    for tag in ordinary - {"omhy"}:
+        # An unspecified resolver inherits the full route-level options, not just its tag.
+        if out[tag].get("domain_resolver") not in (None, ""):
+            _tun_resolver(out[tag], "domain_resolver", final, protected)
+    _tun_resolver(wire, "domain_resolver", "bootstrap", protected)
+
+
 def make_configs(node, network, tun, bridge_key, metadata=None):
     directory = policy_dir(tun)
     config = json.loads((directory / "sing-box.json").read_text(encoding="utf-8-sig"))
@@ -120,6 +202,13 @@ def make_configs(node, network, tun, bridge_key, metadata=None):
     config["log"].update(level="debug", disabled=False)
     if metadata is not None:
         metadata["policyVersion"] = version
+    config["inbounds"].append({"type": "direct", "tag": "node-wire", "network": "udp",
+                               "listen": "127.0.0.1", "listen_port": WIRE})
+    if tun:
+        overlay = json.loads((ROOT / "tun.json").read_text(encoding="utf-8-sig"))
+        config["inbounds"].append(overlay["inbound"])
+        config["route"]["rules"][:0] = overlay["rules"]
+        _protect_tun_dns(config, network)
     bridge = next(x for x in config["outbounds"] if x["tag"] == "omhy")
     bridge.update(username="sgfg", password=bridge_key)
     for item in config["outbounds"]:
@@ -127,16 +216,10 @@ def make_configs(node, network, tun, bridge_key, metadata=None):
             item["bind_interface"] = network["name"]
     bootstrap = next(x for x in config["dns"]["servers"] if x["tag"] == "bootstrap")
     bootstrap.update(server=network["dns"], bind_interface=network["name"])
-    config["inbounds"].append({"type": "direct", "tag": "node-wire", "network": "udp",
-                               "listen": "127.0.0.1", "listen_port": WIRE})
     config["route"]["rules"].insert(0, {
         "inbound": ["node-wire"], "action": "route", "outbound": "node-physical",
         "override_address": node["server"], "override_port": node["port"], "udp_connect": True,
     })
-    if tun:
-        overlay = json.loads((ROOT / "tun.json").read_text(encoding="utf-8-sig"))
-        config["inbounds"].append(overlay["inbound"])
-        config["route"]["rules"][1:1] = overlay["rules"]
     transport = {
         "server": f"127.0.0.1:{WIRE}", "auth": node["auth"], "lazy": False,
         "tls": {"sni": node["sni"], "insecure": False},

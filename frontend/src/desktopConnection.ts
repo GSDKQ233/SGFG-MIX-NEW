@@ -35,6 +35,20 @@ const sameProxyFault = (a?: ProxyFault, b?: ProxyFault) => !!a && !!b
   && a.session === b.session && a.generation === b.generation && a.error === b.error
 const sameStop = (a: StopIdentity | undefined, b: StopIdentity) =>
   a?.session === b.session && a.generation === b.generation
+function retainsPriorProxyFault(s: State, prior: ProxyFault, receipt: StopIdentity) {
+  if (!sameStop(s.lastProtectedStop,receipt) || s.guard !== 'IDLE' || s.active !== false
+      || s.authenticated !== false || s.localProxyActive !== false) return false
+  const fault = inactiveProxyFault(s)
+  if (fault) return sameProxyFault(fault,prior)
+  if (s.error) return false
+  // The independently read user file may be absent, or show a settled
+  // version of one of the two known sessions. Neither is a newer fault.
+  if (s.mode === undefined && s.phase === undefined)
+    return s.session === undefined && s.generation === undefined
+  if (s.phase !== 'stopped') return false
+  if (s.mode === 'tun') return s.session === receipt.session && s.generation === receipt.generation
+  return s.mode === 'proxy' && s.session === prior.session && s.generation === prior.generation
+}
 interface Observation {
   tone: Tone
   text: string
@@ -59,7 +73,7 @@ export function createDesktopConnection(read: () => Promise<State>, changed: (s:
   let stopBeforeRequest: StopAttempt | undefined
   let protectedFence = false
   let lastIdleProxyFault: ProxyFault | undefined
-  let dismissedProxyFault: {fault: ProxyFault; receipt: StopIdentity} | undefined
+  let confirmedPriorProxyFault: {fault: ProxyFault; receipt: StopIdentity} | undefined
   function isCurrentLocal(s: State) {
     return s.mode === 'proxy' && s.guard === 'IDLE' && s.active === true
       && s.localProxyActive === true && !!sessionId(s) && localPhases.includes(s.phase || '')
@@ -81,17 +95,18 @@ export function createDesktopConnection(read: () => Promise<State>, changed: (s:
     if (protectedGuards.includes(s.guard || '')) protectedFence = true
     const receipt = s.lastProtectedStop
     const fault = inactiveProxyFault(s)
-    if (dismissedProxyFault && (!sameStop(receipt,dismissedProxyFault.receipt)
-        || !sameProxyFault(fault,dismissedProxyFault.fault))) dismissedProxyFault = undefined
+    if (confirmedPriorProxyFault && !retainsPriorProxyFault(s,confirmedPriorProxyFault.fault,confirmedPriorProxyFault.receipt))
+      confirmedPriorProxyFault = undefined
     if (s.guard === 'IDLE' && stop?.outcome === 'succeeded' && receipt && sameStop(receipt,stop.target)) {
-      // Guard's receipt does not date the per-user file. Only ignore the exact
-      // inactive proxy error this window observed before the protected Stop.
-      if (fault && fault.session !== receipt.session && sameProxyFault(fault,stop.priorProxyFault))
-        dismissedProxyFault = {fault,receipt:{...receipt}}
+      // Remember the known prior fault even if the first receipt arrives
+      // without its user mirror. Rendering still needs the exact fault again.
+      const prior = stop.priorProxyFault
+      if (prior && prior.session !== receipt.session && retainsPriorProxyFault(s,prior,receipt))
+        confirmedPriorProxyFault = {fault:prior,receipt:{...receipt}}
       stop = undefined
       protectedFence = false
     }
-    if (!dismissedProxyFault && s.guard === 'IDLE' && s.mode === 'proxy'
+    if (!confirmedPriorProxyFault && s.guard === 'IDLE' && s.mode === 'proxy'
         && (s.active === false || s.localProxyActive === true)) lastIdleProxyFault = fault
     // Quiescence or an exact local Event can settle the current mode without
     // confirming the historical protected Stop (the receipt is checked above).
@@ -103,7 +118,7 @@ export function createDesktopConnection(read: () => Promise<State>, changed: (s:
     const canRecover = faults.includes(guard)
     const awaitingStop = !!stop
     const proxyFault = inactiveProxyFault(s)
-    const oldProxyFault = !!dismissedProxyFault && sameProxyFault(proxyFault,dismissedProxyFault.fault)
+    const oldProxyFault = !!confirmedPriorProxyFault && sameProxyFault(proxyFault,confirmedPriorProxyFault.fault)
     const connectionError = s?.phase === 'error' && typeof s.error === 'string' && !oldProxyFault
       && (!awaitingStop || s.mode === 'tun' || s.localProxyActive === true
         || (proxyFault && !sameProxyFault(proxyFault,stop?.priorProxyFault))) ? s.error : undefined
@@ -176,7 +191,7 @@ export function createDesktopConnection(read: () => Promise<State>, changed: (s:
     beginLocalStart() {
       ++latestRequest
       lastIdleProxyFault = undefined
-      dismissedProxyFault = undefined
+      confirmedPriorProxyFault = undefined
       if (stop) stop = {...stop,priorProxyFault:undefined}
     },
     finishProtectedStop(outcome: StopResult) {

@@ -9,12 +9,16 @@ const closed: State = {...tun, active:false, authenticated:false, guard:'IDLE', 
 const receipt = {session:tun.session!,generation:tun.generation!}
 const priorProxyError: State = {...local,active:false,localProxyActive:false,authenticated:false,
   phase:'error',error:'OMHY: timeout'}
+const receiptWithoutMirror: State = {active:false,localProxyActive:false,authenticated:false,
+  guard:'IDLE',lastProtectedStop:receipt}
 
 function fixture() {
   let answer = async () => closed
-  const ui = createDesktopConnection(() => answer(), () => {})
+  let snapshot: State | undefined
+  const ui = createDesktopConnection(() => answer(), s => { snapshot = s })
   return {
     ui,
+    snapshot: () => snapshot,
     observe: async (state: State) => { answer = async () => state; await ui.refresh() },
     reject: async () => { answer = async () => { throw Error('desktop status unavailable') }; await ui.refresh() },
     hold: () => {
@@ -139,6 +143,53 @@ test('a confirmed protected Stop does not promote the previously observed inacti
     await f.observe(sample)
     expect(f.ui.view()).toMatchObject({tone:'idle',text:'已断开',short:'',awaitingStop:false,canStart:true,canStop:false})
     expect(f.ui.view().connectionError).toBeUndefined()
+  }
+})
+
+test('a confirmed Stop remembers the earlier proxy error through an empty or clean user mirror', async () => {
+  for (const first of [
+    receiptWithoutMirror,
+    {...closed,lastProtectedStop:receipt},
+    {...priorProxyError,phase:'stopped',error:undefined,lastProtectedStop:receipt},
+  ]) {
+    const f = fixture()
+    await f.observe(priorProxyError)
+    await f.observe(tun)
+    expect(f.ui.beginProtectedStop(receipt)).toBe(true)
+    f.ui.finishProtectedStop('succeeded')
+    await f.observe(first)
+    expect(f.ui.view()).toMatchObject({tone:'idle',text:'已断开',awaitingStop:false})
+    await f.observe(receiptWithoutMirror)
+    await f.reject()
+    expect(f.ui.view()).toMatchObject({tone:'unknown',canStart:false})
+    await f.observe({...priorProxyError,lastProtectedStop:receipt})
+    expect(f.ui.view()).toMatchObject({tone:'idle',text:'已断开',awaitingStop:false})
+    expect(f.ui.view().connectionError).toBeUndefined()
+    // This is a display-only decision, not cleanup of the underlying diagnostics.
+    expect(f.snapshot()).toEqual({...priorProxyError,lastProtectedStop:receipt})
+  }
+})
+
+test('a new proxy fault, changed receipt, or lost Guard invalidates the stored failure attribution', async () => {
+  const replay = {...priorProxyError,lastProtectedStop:receipt}
+  for (const next of [
+    {...replay,session:'e'.repeat(32)},
+    {...replay,generation:'f'.repeat(32)},
+    {...replay,active:true,localProxyActive:true},
+    {...replay,lastProtectedStop:{...receipt,generation:'f'.repeat(32)}},
+    {...replay,lastProtectedStop:undefined},
+    {...replay,guard:'UNAVAILABLE'},
+  ]) {
+    const f = fixture()
+    await f.observe(priorProxyError)
+    await f.observe(tun)
+    expect(f.ui.beginProtectedStop(receipt)).toBe(true)
+    f.ui.finishProtectedStop('succeeded')
+    await f.observe(receiptWithoutMirror)
+    await f.observe(next)
+    expect(f.ui.view()).toMatchObject({tone:'fault',connectionError:'OMHY: timeout'})
+    await f.observe(replay)
+    expect(f.ui.view()).toMatchObject({tone:'fault',connectionError:'OMHY: timeout'})
   }
 })
 

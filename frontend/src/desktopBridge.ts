@@ -8,7 +8,7 @@ export class DesktopElevationCancelled extends Error {
 export async function desktop<T>(action: string, data: unknown = {}): Promise<T> {
   const reply = await Call.ByID(2574230763, action, JSON.stringify(data)) as string
   const result = JSON.parse(reply)
-  if (['start-tun','stop','recover','sync-protected'].includes(action) && result?.outcome === 'elevation-cancelled')
+  if (['start-tun','stop-tun','recover','sync-protected'].includes(action) && result?.outcome === 'elevation-cancelled')
     throw new DesktopElevationCancelled()
   return result as T
 }
@@ -20,7 +20,11 @@ export interface Node { id: string; server: string; port: number; sni: string }
 export interface Geo { active: string; previous: string; checked: number; retry: number; auto: boolean; hours: number; error: string; used: string; fallbacks: string[]; source: string }
 export interface Preferences { logon: boolean; autoConnect: boolean; loginNode: string; nextNode: string }
 export interface Summary { policy: Policy; revision: string; nodes: { revision: string; default: string; items: Node[] }; geo: Geo; machineGeo: string; machinePolicy: string; preferences: Preferences }
-export interface State { active: boolean; phase?: string; error?: string; node?: string; mode?: string; guard?: string; policyVersion?: string; policyError?: string; generation?: string }
+// Presence of lastProtectedStop means the installed backend verified a completed
+// protected receipt in its machine-owned store, not an observation from the user mirror.
+export interface StopIdentity { session: string; generation: string }
+// Unlike active, localProxyActive confirms the exact local proxy session's Event.
+export interface State { active: boolean; localProxyActive?: boolean; phase?: string; authenticated?: boolean; error?: string; node?: string; mode?: string; guard?: string; policyVersion?: string; policyError?: string; session?: string; generation?: string; lastProtectedStop?: StopIdentity }
 export const fields = ['domain', 'domain_suffix', 'domain_keyword', 'domain_regex', 'ip_cidr', 'process_name', 'process_path_regex', 'rule_set']
 export const fieldLabels: Record<string,string> = {domain:'完整域名',domain_suffix:'域名后缀',domain_keyword:'域名关键词',domain_regex:'域名正则',ip_cidr:'IP 网段',process_name:'进程名',process_path_regex:'进程路径正则',rule_set:'Geo 规则集'}
 export const ruleField = (r: Rule) => fields.find(k => Array.isArray(r[k])) || ''

@@ -12,16 +12,15 @@ import { candyBurst } from '../confetti'
 import ModalDialog from '../components/ModalDialog.vue'
 import TitleBar from '../components/TitleBar.vue'
 import TurtleRunner from '../components/TurtleRunner.vue'
-import { desktop, type State as DesktopState } from '../desktopBridge'
+import { desktopStatus, desktopVisible } from '../desktopStatus'
 
 const emit = defineEmits<{(e:'manage'):void}>()
-const desktopState = ref<DesktopState>({active:false})
 let desktopTimer: number | undefined
 let desktopReading = false
 async function refreshDesktop() {
   if (desktopReading || document.hidden || location.hash === '#/manage') return
   desktopReading = true
-  try { desktopState.value = await desktop<DesktopState>('status') } catch {} finally { desktopReading = false }
+  try { await desktopStatus.refresh() } finally { desktopReading = false }
 }
 onMounted(() => { void refreshDesktop(); desktopTimer=window.setInterval(refreshDesktop,4000) })
 onUnmounted(() => window.clearInterval(desktopTimer))
@@ -394,8 +393,8 @@ onUnmounted(() => {
         </div>
         <div class="header-trail" aria-hidden="true"><TurtleRunner /></div>
         <button class="manage-chip" aria-label="打开桌面管理" @click="emit('manage')">
-          <span class="status-dot" :class="{ on: desktopState.active }"></span>
-          桌面管理<span v-if="desktopState.active" class="chip-node">{{ desktopState.mode === 'tun' ? 'TUN' : '本机' }} · {{ desktopState.node }}</span>
+          <span class="status-dot" :class="{ on: desktopVisible.tone==='online',bad:desktopVisible.tone==='fault' }"></span>
+          桌面管理<span v-if="desktopVisible.short" class="chip-node">{{ desktopVisible.short }}</span>
           <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 4 4 4-4 4"/></svg>
         </button>
         <button class="btn plain icon settings-btn" title="偏好设置（Ctrl+,）" aria-label="偏好设置" @click="openOptions">

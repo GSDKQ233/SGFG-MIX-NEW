@@ -20,9 +20,13 @@ def clicks(dist):
     ]}
     summary = {"policy": {"rules": [], "final": "omhy"}, "revision": "fixture", "nodes": registry,
                "geo": {"auto": False, "hours": 24, "source": "auto"}}
-    state = {"active": False, "guard": "IDLE", "node": "C", "mode": "tun"}
+    state = {"active": False, "guard": "IDLE", "node": "C", "mode": "tun", "phase": "stopped",
+             "authenticated": False, "session": "1" * 32, "generation": "2" * 32}
     cancelled, calls, held, faults = set(), [], [], []
+    held_stop = []
     hold_status = False
+    hold_stop = False
+    serial = 0
     real_error = False
     reason = "当前会话的快照不可用（测试）。"
     cancel_text = "已取消 Windows 授权，本次操作未执行。"
@@ -32,7 +36,7 @@ def clicks(dist):
         route.fulfill(json=json.dumps(value, ensure_ascii=False))
 
     def serve(route):
-        nonlocal hold_status
+        nonlocal hold_status, serial
         url = urlsplit(route.request.url)
         if url.netloc != "sgfg.test":
             return route.abort()
@@ -54,12 +58,27 @@ def clicks(dist):
             return
         if real_error and action == "start-tun":
             return route.fulfill(status=500, json={"kind": "RuntimeError", "message": "虚拟网卡启动失败"})
+        if action == "stop-tun":
+            assert data == {k: state[k] for k in ("session", "generation")}, data
+        if action == "stop":
+            assert data == {"session": state["session"]} and state["mode"] == "proxy", data
+            state.update(active=False, authenticated=False, localProxyActive=False, phase="stopped")
+            return reply(route, {})
         if action in cancelled:
             return reply(route, {"outcome": "elevation-cancelled"})
-        if action in ("start-tun", "stop", "recover"):
-            state.update(active=action == "start-tun", guard="ACTIVE" if action == "start-tun" else "IDLE")
+        if action == "stop-tun" and hold_stop:
+            held_stop.append(route)
+            return
+        if action in ("start-tun", "stop-tun", "recover"):
+            active = action == "start-tun"
+            if action == "stop-tun" and state["mode"] == "tun":
+                state["lastProtectedStop"] = {k: state[k] for k in ("session", "generation")}
+            state.update(active=active, authenticated=active, localProxyActive=False, mode="tun",
+                         phase="running" if active else "stopped", guard="ACTIVE" if active else "IDLE")
             if action == "start-tun":
-                state["node"] = data["id"]
+                serial += 1
+                state.pop("lastProtectedStop", None)
+                state.update(node=data["id"], session=f"{serial:032x}", generation=f"{100 + serial:032x}")
         return reply(route, {"status": state, "summary": summary, "flows": {"rows": [], "reason": reason},
                              "test-route": {"result": "TLS 1.3 · HTTP 200", "outbound": "尚无内核证据",
                                             "reason": reason, "id": ""}}.get(action, {}))
@@ -105,7 +124,7 @@ def clicks(dist):
             button("启动受保护 TUN…").click()
             expect(button("断开")).to_be_enabled()
             expect(page.locator(".pill.state")).to_have_text("受保护 TUN · C")
-            cancelled.add("stop")
+            cancelled.add("stop-tun")
             button("断开").click()
             neutral()
             expect(button("断开")).to_be_enabled()
@@ -132,15 +151,69 @@ def clicks(dist):
             button("同步到受保护 TUN…").click()
             page.get_by_role("dialog").get_by_role("button", name="确认", exact=True).click()
             neutral()
+            cancelled.clear()
+            # Feed the exact bad combination observed during a protected Stop:
+            # a generic live event, old local B, and a lost Guard observation.
+            tab("连接").click()
+            button("恢复网络…").click()
+            expect(button("启动受保护 TUN…")).to_be_enabled()
+            page.get_by_role("combobox", name="连接节点").select_option("B")
+            button("启动受保护 TUN…").click()
+            pill = page.locator(".pill.state")
+            expect(pill).to_have_text("受保护 TUN · B")
+            expect(pill.locator(".status-dot.on")).to_have_count(1)
+            attempted_id = {k: state[k] for k in ("session", "generation")}
+            hold_stop = True
+            recover_count = sum(action == "recover" for action, _ in calls)
+            button("断开").click()
+            expect(pill).to_have_text("正在断开受保护 TUN")
+            assert len(held_stop) == 1
+            state.update(active=True, authenticated=True, localProxyActive=False, mode="proxy", guard="UNAVAILABLE",
+                         phase="running", node="B", session="7" * 32, generation="8" * 32)
+            held_stop.pop().fulfill(status=500, json={"kind": "RuntimeError", "message": "保护停止确认超时"})
+            hold_stop = False
+            expect(footer).to_have_text("保护停止确认超时")
+            expect(pill).to_have_text("TUN 停止未确认，守护服务不可用")
+            expect(pill.locator(".status-dot.on")).to_have_count(0)
+            expect(button("启动受保护 TUN…")).to_be_disabled()
+            expect(button("连接本机代理")).to_be_disabled()
+            expect(button("恢复网络…")).to_be_visible()
+            assert sum(action == "recover" for action, _ in calls) == recover_count
+            state.update(active=False, authenticated=True, mode="tun", phase="error",
+                         error="保护停止确认超时（当前会话）", **attempted_id)
+            tab("分流诊断").click()
+            expect(button("经本地 SOCKS 测试 HTTPS")).to_be_disabled()
+            tab("连接").click()
+            expect(page.get_by_role("alert")).to_have_text(state["error"])
+            expect(pill.locator(".status-dot.on")).to_have_count(0)
+            state.update(active=False, authenticated=False, phase="stopped", guard="IDLE",
+                         lastProtectedStop=attempted_id)
+            tab("分流诊断").click()
+            tab("连接").click()
+            expect(pill).to_have_text("当前未连接")
+            expect(page.get_by_text("上次 TUN 断开请求失败，未确认正常停止。", exact=True)).to_be_visible()
+            expect(button("连接本机代理")).to_be_enabled()
+            local_session = "a" * 32
+            state.update(active=True, authenticated=False, localProxyActive=True, mode="proxy",
+                         phase="starting", session=local_session)
+            tab("分流诊断").click()
+            tab("连接").click()
+            expect(button("断开")).to_be_enabled()
+            expect(pill.locator(".status-dot.on")).to_have_count(0)
+            button("断开").click()
+            expect(footer).to_contain_text("完成")
+            assert ("stop", {"session": local_session}) in calls
+            assert ("stop-tun", attempted_id) in calls
             page.set_viewport_size({"width": 460, "height": 640})
             tab("节点").click()
             expect(page.locator(".nodes-table tbody tr")).to_have_count(3)
+            expect(page.locator(".nodes-table .tag.ok")).to_have_count(0)
             for el in [page.locator(".nodes-table td.num").first, page.locator(".nodes-table .tag").first]:
                 # Single text line in actual layout, not just the presence of a CSS class.
                 assert el.evaluate("""el => {const r=new Range();r.selectNodeContents(el);
                                        return r.getClientRects().length === 1}""")
             assert not faults, faults
-            print("OK: cancel/start/retry/stop/recover/sync, Unicode error, SOCKS/empty evidence, narrow three-node table")
+            print("OK: cancel/start/retry/stop/recover/sync, protected Stop with stale local B, Unicode error, SOCKS/empty evidence, narrow three-node table")
         finally:
             browser.close()
 

@@ -75,10 +75,28 @@ var allowedManagement = map[string]bool{
 	"geo-settings": true, "geo-now": true, "geo-undo": true,
 }
 var desktopNodeID = regexp.MustCompile("^[A-Z0-9][A-Z0-9_-]{0,23}$")
+var desktopSessionID = regexp.MustCompile("^[a-f0-9]{32}$")
 
-// "stop" can delegate to the native stop-tun helper via the Python controller.
 func desktopMayElevate(action string) bool {
-	return action == "start-tun" || action == "stop" || action == "recover" || action == "sync-protected"
+	return action == "start-tun" || action == "stop-tun" || action == "recover" || action == "sync-protected"
+}
+
+// IDs select a target only; the installed controller checks authority and the live object again.
+func desktopStopArgs(action, payload string) ([]string, error) {
+	var target struct {
+		Session    string `json:"session"`
+		Generation string `json:"generation"`
+	}
+	if json.Unmarshal([]byte(payload), &target) != nil || !desktopSessionID.MatchString(target.Session) {
+		return nil, errors.New("连接会话不明确，未发送断开请求。")
+	}
+	if action == "stop-tun" && desktopSessionID.MatchString(target.Generation) {
+		return []string{"stop-tun", target.Session, target.Generation}, nil
+	}
+	if action == "stop" && target.Generation == "" {
+		return []string{"stop", "--local-session", target.Session}, nil
+	}
+	return nil, errors.New("连接代次或断开模式不明确，未发送断开请求。")
 }
 
 func desktopCommandFailure(action string, code int, stderr []byte, err error) (string, error) {
@@ -128,8 +146,19 @@ func (s *DesktopService) Dispatch(action string, payload string) (string, error)
 	switch {
 	case api:
 		args = append(args, "manage", action)
-	case action == "status" || action == "stop":
+	case action == "status":
 		args = append(args, action)
+	case action == "stop" || action == "stop-tun":
+		stopArgs, err := desktopStopArgs(action, payload)
+		if err != nil {
+			return "", err
+		}
+		if action == "stop-tun" {
+			exe = filepath.Join(home, "SGFG-Desktop.exe")
+			args = stopArgs
+		} else {
+			args = append(args, stopArgs...)
+		}
 	case action == "start":
 		args = append(args, "start", "--node", node.ID)
 	case action == "start-tun" || action == "recover" || action == "sync-protected":

@@ -7,6 +7,8 @@ const local: State = {active:true, localProxyActive:true, mode:'proxy', phase:'r
 const tun: State = {...local, localProxyActive:false, mode:'tun', guard:'ACTIVE', session:'3'.repeat(32), generation:'4'.repeat(32)}
 const closed: State = {...tun, active:false, authenticated:false, guard:'IDLE', phase:'stopped'}
 const receipt = {session:tun.session!,generation:tun.generation!}
+const priorProxyError: State = {...local,active:false,localProxyActive:false,authenticated:false,
+  phase:'error',error:'OMHY: timeout'}
 
 function fixture() {
   let answer = async () => closed
@@ -121,6 +123,101 @@ test('only a successful command plus fresh IDLE and the exact machine receipt co
   }
   await f.observe({...closed,lastProtectedStop:receipt})
   expect(f.ui.view()).toMatchObject({awaitingStop:false,tone:'idle',text:'已断开'})
+})
+
+test('a confirmed protected Stop does not promote the previously observed inactive proxy error', async () => {
+  const f = fixture()
+  await f.observe(priorProxyError)
+  expect(f.ui.view()).toMatchObject({tone:'fault',connectionError:'OMHY: timeout',canStart:true})
+  await f.observe(tun)
+  expect(f.ui.beginProtectedStop(receipt)).toBe(true)
+  const sameOldMirror = {...priorProxyError,lastProtectedStop:receipt}
+  await f.observe(sameOldMirror)
+  expect(f.ui.view()).toMatchObject({tone:'pending',awaitingStop:true})
+  f.ui.finishProtectedStop('succeeded')
+  for (const sample of [sameOldMirror,{...sameOldMirror}]) {
+    await f.observe(sample)
+    expect(f.ui.view()).toMatchObject({tone:'idle',text:'已断开',short:'',awaitingStop:false,canStart:true,canStop:false})
+    expect(f.ui.view().connectionError).toBeUndefined()
+  }
+})
+
+test('a mismatched receipt or cancelled command cannot dismiss the older proxy error', async () => {
+  const f = fixture()
+  await f.observe(priorProxyError)
+  await f.observe(tun)
+  expect(f.ui.beginProtectedStop(receipt)).toBe(true)
+  f.ui.finishProtectedStop('succeeded')
+  await f.observe({...priorProxyError,lastProtectedStop:{...receipt,generation:'e'.repeat(32)}})
+  expect(f.ui.view()).toMatchObject({tone:'fault',awaitingStop:true,text:'当前未连接'})
+  await f.observe({...priorProxyError,lastProtectedStop:receipt})
+  expect(f.ui.view()).toMatchObject({tone:'idle',awaitingStop:false})
+
+  const cancelled = fixture()
+  await cancelled.observe(priorProxyError)
+  await cancelled.observe(tun)
+  expect(cancelled.ui.beginProtectedStop(receipt)).toBe(true)
+  cancelled.ui.finishProtectedStop('cancelled')
+  await cancelled.observe({...priorProxyError,lastProtectedStop:receipt})
+  expect(cancelled.ui.view()).toMatchObject({tone:'fault',awaitingStop:false,connectionError:'OMHY: timeout'})
+})
+
+test('a new inactive proxy error is visible even next to the same valid protected Stop receipt', async () => {
+  const f = fixture()
+  await f.observe(priorProxyError)
+  await f.observe(tun)
+  expect(f.ui.beginProtectedStop(receipt)).toBe(true)
+  f.ui.finishProtectedStop('succeeded')
+  // A second window can start and fail before the first status read returns.
+  const current = {...priorProxyError,session:'a'.repeat(32),generation:'b'.repeat(32),lastProtectedStop:receipt}
+  await f.observe(current)
+  expect(f.ui.view()).toMatchObject({tone:'fault',awaitingStop:false,connectionError:'OMHY: timeout'})
+
+  // A receipt alone is not evidence that an error was observed before the Stop.
+  const other = fixture()
+  await other.observe(tun)
+  expect(other.ui.beginProtectedStop(receipt)).toBe(true)
+  other.ui.finishProtectedStop('succeeded')
+  await other.observe({...priorProxyError,lastProtectedStop:receipt})
+  expect(other.ui.view()).toMatchObject({tone:'fault',awaitingStop:false,connectionError:'OMHY: timeout'})
+})
+
+test('an explicit local start or a live fault invalidates stale-proxy suppression', async () => {
+  for (const cause of ['start','live','new-generation','new-error'] as const) {
+    const f = fixture()
+    await f.observe(priorProxyError)
+    await f.observe(tun)
+    expect(f.ui.beginProtectedStop(receipt)).toBe(true)
+    f.ui.finishProtectedStop('succeeded')
+    const old = {...priorProxyError,lastProtectedStop:receipt}
+    await f.observe(old)
+    expect(f.ui.view()).toMatchObject({tone:'idle',awaitingStop:false})
+    if (cause==='start') {
+      const beforeStart=f.hold()
+      f.ui.beginLocalStart()
+      beforeStart.resolve(tun)
+      await beforeStart.pending
+    }
+    const next = cause==='live' ? {...old,active:true,localProxyActive:true}
+      : cause==='new-generation' ? {...old,generation:'a'.repeat(32)}
+      : cause==='new-error' ? {...old,error:'OMHY: certificate'}
+      : old
+    await f.observe(next)
+    expect(f.ui.view()).toMatchObject({tone:'fault',connectionError:next.error})
+  }
+})
+
+test('a same-cohort TUN fault or genuine Guard fault remains visible after a protected Stop', async () => {
+  for (const guard of ['IDLE','UNAVAILABLE'] as const) {
+    const f = fixture()
+    await f.observe(priorProxyError)
+    await f.observe(tun)
+    expect(f.ui.beginProtectedStop(receipt)).toBe(true)
+    f.ui.finishProtectedStop('succeeded')
+    await f.observe({...priorProxyError,lastProtectedStop:receipt})
+    await f.observe({...closed,lastProtectedStop:receipt,phase:'error',guard,error:'TUN diagnostic'})
+    expect(f.ui.view()).toMatchObject({tone:'fault',connectionError:'TUN diagnostic',canRecover:guard!=='IDLE'})
+  }
 })
 
 test('a failed command stays unconfirmed without blocking an identified fresh local Event', async () => {

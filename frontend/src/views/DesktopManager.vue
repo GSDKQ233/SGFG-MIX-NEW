@@ -128,6 +128,7 @@ function connection(action:string) {
    if(stop?.mode==='tun'&&!desktopStatus.beginProtectedStop(stop)){
      void desktopStatus.refresh();throw new Error('连接会话已改变，未发送断开请求。')
    }
+   if(action==='start')desktopStatus.beginLocalStart()
    try{
      if(stop?.mode==='tun')await desktop('stop-tun',{session:stop.session,generation:stop.generation})
      else if(stop)await desktop('stop',{session:stop.session})
@@ -170,7 +171,7 @@ function connection(action:string) {
       <div class="facts"><div><small>当前连接</small><strong>{{visible.text}}</strong></div><div><small>守护服务</small><strong :class="{bad:visible.canRecover}">{{guardText[state?.guard||'']||'状态未知'}}</strong></div><div><small>本机代理地址</small><code>127.0.0.1:17888</code></div><div><small>运行中的规则 / Geo</small><code>{{visible.tone==='online' ? (state?.policyVersion?.split('/').map(shortVersion).join(' / ')||'读取中') : '—'}}</code></div></div>
       <p v-if="visible.stopNotice" class="callout" role="status">{{visible.stopNotice}}</p>
       <p v-if="visible.tone==='online' && state?.policyError" class="callout bad">{{state.policyError}}</p>
-      <p v-if="state?.phase === 'error' && state.error && (!visible.awaitingStop || state.mode==='tun')" class="callout bad" role="alert">{{state.error}}</p>
+      <p v-if="visible.connectionError" class="callout bad" role="alert">{{visible.connectionError}}</p>
       <p v-if="summary && !summary.nodes.items.length" class="callout">尚未配置桌面节点。请先去<button class="btn plain sm" @click="tab='节点'">节点</button>添加。</p>
       <div class="panel">
         <div class="actions"><label class="inline">节点<select class="field" aria-label="连接节点" v-model="selectedNode"><option v-for="n in summary?.nodes.items" :key="n.id">{{n.id}}</option></select></label><button class="btn sm" :disabled="!visible.canStart" @click="connection('start')">连接本机代理</button><button class="btn soft sm" :disabled="!visible.canStart" @click="connection('start-tun')">启动受保护 TUN…</button><button class="btn danger sm" :disabled="!visible.canStop" @click="connection('stop')">断开</button><button v-if="visible.canRecover" class="btn danger sm" @click="connection('recover')">恢复网络…</button></div>

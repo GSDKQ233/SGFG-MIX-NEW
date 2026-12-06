@@ -28,6 +28,7 @@ def clicks(dist):
     hold_stop = False
     serial = 0
     real_error = False
+    replayed_proxy_error = None
     reason = "当前会话的快照不可用（测试）。"
     cancel_text = "已取消 Windows 授权，本次操作未执行。"
 
@@ -56,6 +57,10 @@ def clicks(dist):
             hold_status = False
             held.append(route)
             return
+        if action == "start" and replayed_proxy_error:
+            state.clear()
+            state.update(replayed_proxy_error)
+            return route.fulfill(status=500, json={"kind": "RuntimeError", "message": state["error"]})
         if real_error and action == "start-tun":
             return route.fulfill(status=500, json={"kind": "RuntimeError", "message": "虚拟网卡启动失败"})
         if action == "stop-tun":
@@ -72,7 +77,12 @@ def clicks(dist):
         if action in ("start-tun", "stop-tun", "recover"):
             active = action == "start-tun"
             if action == "stop-tun" and state["mode"] == "tun":
-                state["lastProtectedStop"] = {k: state[k] for k in ("session", "generation")}
+                receipt = {k: state[k] for k in ("session", "generation")}
+                if replayed_proxy_error:
+                    state.clear()
+                    state.update(replayed_proxy_error, lastProtectedStop=receipt)
+                    return reply(route, {})
+                state["lastProtectedStop"] = receipt
             state.update(active=active, authenticated=active, localProxyActive=False, mode="tun",
                          phase="running" if active else "stopped", guard="ACTIVE" if active else "IDLE")
             if action == "start-tun":
@@ -138,6 +148,26 @@ def clicks(dist):
             tab("连接").click()
             button("断开").click()
             expect(page.locator(".pill.state")).to_have_text("已断开")
+
+            # The secure machine file confirms Stop; the unrelated user mirror
+            # may still be the earlier failed B proxy. A new B fault is distinct.
+            replayed_proxy_error = dict(active=False, authenticated=False, localProxyActive=False,
+                                        mode="proxy", phase="error", guard="IDLE", node="B",
+                                        session="e" * 32, generation="f" * 32, error="OMHY: timeout")
+            page.get_by_role("combobox", name="连接节点").select_option("B")
+            button("连接本机代理").click()
+            expect(page.get_by_role("alert")).to_have_text("OMHY: timeout")
+            button("启动受保护 TUN…").click()
+            expect(page.locator(".pill.state")).to_have_text("受保护 TUN · B")
+            button("断开").click()
+            expect(page.locator(".pill.state")).to_have_text("已断开")
+            expect(page.get_by_role("alert")).to_have_count(0)
+            replayed_proxy_error = None
+            state.update(session="c" * 32, generation="d" * 32)
+            tab("分流诊断").click()
+            expect(page.locator(".pill.state")).to_have_text("连接异常")
+            tab("连接").click()
+            expect(page.get_by_role("alert")).to_have_text("OMHY: timeout")
             state["guard"] = "LOCKED"
             # Force a refresh via normal navigation rather than sleeping for polling.
             tab("分流诊断").click()
@@ -213,7 +243,7 @@ def clicks(dist):
                 assert el.evaluate("""el => {const r=new Range();r.selectNodeContents(el);
                                        return r.getClientRects().length === 1}""")
             assert not faults, faults
-            print("OK: cancel/start/retry/stop/recover/sync, protected Stop with stale local B, Unicode error, SOCKS/empty evidence, narrow three-node table")
+            print("OK: cancel/start/retry/stop/recover/sync, protected Stop with stale and new local B errors, Unicode error, SOCKS/empty evidence, narrow three-node table")
         finally:
             browser.close()
 

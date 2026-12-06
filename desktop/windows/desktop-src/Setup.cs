@@ -67,6 +67,8 @@ internal static class SetupInstallationTree {
     const int FileIdInfo=18;
     [DllImport("kernel32.dll",EntryPoint="CreateDirectoryW",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
     static extern bool CreateDirectory(string path,ref SecurityAttributes security);
+    [DllImport("kernel32.dll",EntryPoint="MoveFileExW",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
+    static extern bool MoveFileEx(string source,string destination,uint flags);
     [DllImport("kernel32.dll",EntryPoint="CreateFileW",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
     static extern Microsoft.Win32.SafeHandles.SafeFileHandle OpenFile(string path,uint access,uint share,IntPtr security,uint disposition,uint flags,IntPtr template);
     [DllImport("kernel32.dll",SetLastError=true)]
@@ -167,63 +169,97 @@ internal static class SetupInstallationTree {
             throw new IOException("Unexpected entries remain; refusing to remove the ownership marker: "+path);
         removeRoot(path,marker); // marker is last, and the final removal must not recurse
     }
-    static Microsoft.Win32.SafeHandles.SafeFileHandle OpenDirectory(string path,bool shareDelete,out FileIdentity id){
+    static Microsoft.Win32.SafeHandles.SafeFileHandle OpenObject(string path,bool directory,bool shareDelete,out FileIdentity id){
         // FILE_READ_ATTRIBUTES, FILE_SHARE_READ|WRITE[|DELETE], OPEN_EXISTING,
         // FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT (do not follow links).
         var handle=OpenFile(path,0x80,shareDelete?7u:3u,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
         try{
             FileInformation info;
             if(handle.IsInvalid||!GetFileInformationByHandle(handle,out info))
-                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),"Could not check cleanup directory.");
-            if(!PlainDirectory(info.Attributes))throw new IOException("Cleanup target is not a regular directory.");
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),"Could not check cleanup object.");
+            if((info.Attributes&(FileAttributes.Directory|FileAttributes.ReparsePoint))!=(directory?FileAttributes.Directory:0))
+                throw new IOException("Unexpected directory, file, or link during cleanup.");
             // FILE_ID_INFO supplies a 128-bit ID, also suitable for ReFS.
             if(!GetFileInformationByHandleEx(handle,FileIdInfo,out id,(uint)Marshal.SizeOf(typeof(FileIdentity))))
-                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),"Could not verify cleanup directory identity.");
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),"Could not verify cleanup object identity.");
             return handle;
         }catch{handle.Dispose();throw;}
     }
-    static void SameDirectory(FileIdentity original,FileIdentity current){
-        if(current.Volume!=original.Volume||current.High!=original.High||current.Low!=original.Low)
-            throw new IOException("Cleanup directory was replaced; refusing to change its marker.");
+    static Microsoft.Win32.SafeHandles.SafeFileHandle OpenDirectory(string path,bool shareDelete,out FileIdentity id){
+        return OpenObject(path,true,shareDelete,out id);
     }
-    internal static void RemoveMarkerLast(string path,string marker,Action<string> deleteFile,Action<string> removeRoot,
-                                          Action<string> restoreMarker,Action<string> trace){
-        deleteFile(marker);
+    static bool SameObject(FileIdentity original,FileIdentity current){
+        return current.Volume==original.Volume&&current.High==original.High&&current.Low==original.Low;
+    }
+    static void SameDirectory(FileIdentity original,FileIdentity current){
+        if(!SameObject(original,current))throw new IOException("Cleanup directory was replaced; refusing to change its marker.");
+    }
+    internal static void MoveMarkerNoClobber(string source,string dest){
+        // No REPLACE_EXISTING, COPY_ALLOWED, or delay. Keep the same file (and
+        // descriptor), not an ACL reconstructed by a fresh CreateFile call.
+        if(!MoveFileEx(source,dest,0))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),"Could not move the ownership marker.");
+    }
+    static void VerifyParkedMarker(string parked,string parent,FileIdentity original,Action<string> verifyAcl){
+        CheckChild(parked,parent);FileIdentity current;
+        using(OpenObject(parked,false,true,out current)){
+            if(!SameObject(original,current))throw new IOException("Parked ownership marker was replaced; leaving it untouched.");
+            RequireFile(parked,parent,verifyAcl);
+            if(File.ReadAllText(parked)!=MarkerValue)throw new IOException("Unexpected parked ownership marker.");
+        }
+    }
+    internal static void MoveMarkerLast(string path,string parked,Action park,Action<string> removeRoot,
+                                        Action restore,Action<string> discard,Action<string> trace){
+        park();
         try{removeRoot(path);}
         catch{
-            try{restoreMarker(marker);trace("ownership marker restored after root cleanup failed: "+path);}
-            catch(Exception restore){trace("ownership marker not restored: "+restore.Message);}
+            try{restore();trace("ownership marker restored after root cleanup failed: "+path);}
+            catch(Exception e){trace("ownership marker retained at "+Path.GetFileName(parked)+": "+e.Message);}
             throw;
         }
+        // The root is gone. Failure to remove our parked file is housekeeping,
+        // not a failure to remove the root or a reason to orphan anything else.
+        try{discard(parked);}
+        catch(Exception e){trace("ownership marker cleanup incomplete at "+Path.GetFileName(parked)+": "+e.Message);}
     }
     internal static void DeleteVerifiedRoot(string path,string marker,Action<string> verifyAcl,Action<string> removeRoot,Action<string> trace){
         FileIdentity original;
         string parent=Path.GetDirectoryName(path);
-        using(OpenDirectory(path,true,out original)){
-            FileSecurity acl=null;
-            RemoveMarkerLast(path,marker,delegate(string name){
-                FileIdentity current;
-                using(OpenDirectory(path,false,out current)){
-                    SameDirectory(original,current);
-                    RequireOwned(path,parent,verifyAcl);
-                    var remaining=Directory.GetFileSystemEntries(path);
-                    if(remaining.Length!=1||!String.Equals(remaining[0],name,StringComparison.OrdinalIgnoreCase))
-                        throw new IOException("Unexpected entries remain; refusing to remove the ownership marker: "+path);
-                    acl=File.GetAccessControl(name,AccessControlSections.Access|AccessControlSections.Owner|AccessControlSections.Group);
+        CheckChild(path,parent);verifyAcl(parent);
+        string parked=Path.Combine(parent,"Desktop.marker-"+Guid.NewGuid().ToString("N")+".tmp");
+        Microsoft.Win32.SafeHandles.SafeFileHandle markerHold=null;
+        FileIdentity markerId=default(FileIdentity);
+        try{
+            using(OpenDirectory(path,true,out original)){
+                MoveMarkerLast(path,parked,delegate{
+                    FileIdentity current;
+                    using(OpenDirectory(path,false,out current)){
+                        SameDirectory(original,current);
+                        RequireOwned(path,parent,verifyAcl);
+                        var remaining=Directory.GetFileSystemEntries(path);
+                        if(remaining.Length!=1||!String.Equals(remaining[0],marker,StringComparison.OrdinalIgnoreCase))
+                            throw new IOException("Unexpected entries remain; refusing to move the ownership marker: "+path);
+                        CheckChild(parked,parent);
+                        // Keep the original ID live even if another trusted actor moves the parked name.
+                        markerHold=OpenObject(marker,false,true,out markerId);
+                        MoveMarkerNoClobber(marker,parked);
+                    }
+                },removeRoot,delegate{
+                    FileIdentity current;
+                    using(OpenDirectory(path,false,out current)){
+                        SameDirectory(original,current);verifyAcl(path);
+                        if(Directory.GetFileSystemEntries(path).Length!=0)
+                            throw new IOException("Nonempty cleanup directory left untouched; refusing to restore its marker.");
+                        VerifyParkedMarker(parked,parent,markerId,verifyAcl);
+                        CheckChild(marker,path);
+                        MoveMarkerNoClobber(parked,marker);
+                    }
+                },delegate(string name){
+                    VerifyParkedMarker(name,parent,markerId,verifyAcl);
                     File.Delete(name);
-                }
-            },removeRoot,delegate(string name){
-                FileIdentity current;
-                // The old open handle keeps its file ID from being recycled.
-                // Also block a normal rename while opening the new marker.
-                using(OpenDirectory(path,false,out current)){
-                    SameDirectory(original,current);verifyAcl(path);
-                    if(Directory.GetFileSystemEntries(path).Length!=0)
-                        throw new IOException("Nonempty cleanup directory left untouched; refusing to restore its marker.");
-                    CreateMarker(name,acl);
-                }
-            },trace);
-        }
+                },trace);
+            }
+        }finally{if(markerHold!=null)markerHold.Dispose();}
     }
     internal static void FinishBackup(string backup,string legacy,string parent,Action<string> verifyAcl,Action<string> deleteOwned,Action<string> trace){
         // This is post-commit housekeeping. Retain the known-good previous

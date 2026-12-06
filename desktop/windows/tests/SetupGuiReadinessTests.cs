@@ -4,6 +4,9 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Reflection;
 using System.Threading;
 using SgfgDesktop;
@@ -55,8 +58,41 @@ internal static class SetupGuiReadinessTests {
     }
     static void CleanFixture(string folder,string root,Action<string> acl,Action<string> deleteFile){
         SetupInstallationTree.DeleteOwned(folder,root,acl,deleteFile,delegate(string dir,string m){
-            SetupInstallationTree.RemoveMarkerLast(dir,m,deleteFile,Directory.Delete,name=>SetupInstallationTree.CreateMarker(name,null),delegate{});
+            string saved=Path.Combine(root,"fixture-park-"+Guid.NewGuid().ToString("N"));
+            SetupInstallationTree.MoveMarkerLast(dir,saved,()=>File.Move(m,saved),Directory.Delete,()=>File.Move(saved,m),File.Delete,delegate{});
         });
+    }
+    static byte[] AclBinary(RawAcl acl){
+        if(acl==null)return null;
+        byte[] value=new byte[acl.BinaryLength];acl.GetBinaryForm(value,0);return value;
+    }
+    static bool SameBytes(byte[] a,byte[] b){return a==null||b==null?a==b:a.SequenceEqual(b);}
+    static void RequireSameMarker(string path,byte[] bytes,RawSecurityDescriptor before){
+        Assert(File.Exists(path),"native marker absent");
+        var sections=AccessControlSections.Access|AccessControlSections.Owner|AccessControlSections.Group;
+        var after=new RawSecurityDescriptor(File.GetAccessControl(path,sections).GetSecurityDescriptorBinaryForm(),0);
+        bool unchangedBytes=SameBytes(bytes,File.ReadAllBytes(path));
+        bool sameOwner=Object.Equals(before.Owner,after.Owner),sameGroup=Object.Equals(before.Group,after.Group);
+        bool sameDacl=SameBytes(AclBinary(before.DiscretionaryAcl),AclBinary(after.DiscretionaryAcl));
+        bool sameFlags=before.ControlFlags==after.ControlFlags;
+        Console.WriteLine("MARKER_NATIVE bytes={0} owner={1} group={2} dacl={3} flags={4} beforeFlags=0x{5:x4} afterFlags=0x{6:x4} beforeAces={7} afterAces={8}",
+            unchangedBytes,sameOwner,sameGroup,sameDacl,sameFlags,(int)before.ControlFlags,(int)after.ControlFlags,
+            before.DiscretionaryAcl==null?-1:before.DiscretionaryAcl.Count,after.DiscretionaryAcl==null?-1:after.DiscretionaryAcl.Count);
+        Assert(unchangedBytes,"native marker bytes changed");
+        Assert(sameOwner,"native marker owner changed");
+        Assert(sameGroup,"native marker group changed");
+        Assert(sameFlags,"native marker security control flags changed");
+        Assert(sameDacl,"native marker discretionary ACL changed");
+    }
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(Microsoft.Win32.SafeHandles.SafeFileHandle file,int type,[Out]byte[] id,uint size);
+    static byte[] WindowsMarkerId(string path){
+        var id=new byte[24]; // FILE_ID_INFO: volume serial + 128-bit file identifier
+        using(var file=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)){
+            if(!GetFileInformationByHandleEx(file.SafeFileHandle,18,id,(uint)id.Length))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        }
+        return id;
     }
     static void TreeFixture(string test,string root){
         string fixedPath=Path.Combine(root,"Desktop.rollback"),live=Path.Combine(root,"Desktop"),
@@ -136,7 +172,7 @@ internal static class SetupGuiReadinessTests {
             else Assert(File.Exists(Path.Combine(fixedPath,"late-arrival")),"late file was deleted");
             removed.Clear();
             CleanFixture(fixedPath,root,AllowFixture,delegate(string f){removed.Add(f);File.Delete(f);});
-            Assert(removed[removed.Count-1]==marker&&!Directory.Exists(fixedPath),"marker not removed last");
+            Assert(!removed.Contains(marker)&&!Directory.Exists(fixedPath),"marker was deleted as payload or root remained");
             break;
         case "cleanup-failure-post-commit":
             var cannotDelete=Tree(fixedPath,"stale",owner);
@@ -145,21 +181,32 @@ internal static class SetupGuiReadinessTests {
             SetupInstallationTree.FinishBackup(backup,fixedPath,root,verify,p=>CleanFixture(p,root,verify,File.Delete),trace.Add);
             SameTree(live,"new");SameTree(fixedPath,"stale");SameTree(backup,"old");
             Assert(trace.Exists(s=>s.Contains("housekeeping incomplete")),"post-commit retention not logged");break;
-        case "restore-marker": case "dont-overwrite-marker":
+        case "restore-marker": case "dont-overwrite-marker": case "park-cleanup-failure":
             Directory.CreateDirectory(fixedPath);SetupInstallationTree.CreateMarker(marker,null);
-            Assert(File.ReadAllText(marker)==owner,"fixture never stamped");
+            string saved=Path.Combine(root,"parked-marker");
             var failure=new IOException("original nonrecursive root failure");
             bool original=false;
             try{
-                SetupInstallationTree.RemoveMarkerLast(fixedPath,marker,File.Delete,delegate(string p){
-                    Assert(!File.Exists(marker),"marker was not last");
+                SetupInstallationTree.MoveMarkerLast(fixedPath,saved,()=>File.Move(marker,saved),delegate(string p){
+                    Assert(!File.Exists(marker)&&File.ReadAllText(saved)==owner,"marker not parked last");
+                    if(test=="park-cleanup-failure"){Directory.Delete(p,false);return;}
                     if(test=="dont-overwrite-marker")File.WriteAllText(marker,"independent new marker");
                     throw failure;
-                },name=>SetupInstallationTree.CreateMarker(name,null),trace.Add);
+                },()=>File.Move(saved,marker),name=>{
+                    if(test=="park-cleanup-failure")throw new IOException("parked file held");
+                    File.Delete(name);
+                },trace.Add);
             }catch(IOException error){original=Object.ReferenceEquals(error,failure);}
-            Assert(original,"rollback replaced original failure");
-            Assert(File.ReadAllText(marker)==(test=="restore-marker"?owner:"independent new marker"),"missing or overwritten marker");
-            Assert(trace.Exists(s=>s.Contains(test=="restore-marker"?"marker restored":"marker not restored")),"restore outcome not logged");
+            if(test=="park-cleanup-failure"){
+                Assert(!original&&!Directory.Exists(fixedPath)&&File.ReadAllText(saved)==owner,"post-success cleanup undid root removal or removed parked marker");
+                Assert(trace.Exists(s=>s.Contains("cleanup incomplete")),"retained parked marker wasn't logged");
+            }else{
+                Assert(original,"rollback replaced original failure");
+                Assert(File.ReadAllText(marker)==(test=="restore-marker"?owner:"independent new marker"),"missing or overwritten marker");
+                Assert(File.Exists(saved)==(test=="dont-overwrite-marker"),"parked marker incorrectly discarded or leaked");
+                if(test=="dont-overwrite-marker")Assert(File.ReadAllText(saved)==owner,"original parked bytes changed");
+                Assert(trace.Exists(s=>s.Contains(test=="restore-marker"?"marker restored":"marker retained")),"restore outcome not logged");
+            }
             break;
         case "native-stage":
             Tree(stage,"occupied",null);
@@ -167,29 +214,80 @@ internal static class SetupGuiReadinessTests {
             try{SetupInstallationTree.CreateFreshDirectory(stage,root,"D:(A;OICI;FA;;;SY)");}
             catch(System.ComponentModel.Win32Exception e){denied=e.NativeErrorCode==183;}
             Assert(denied,"CreateDirectoryW adopted existing stage");SameTree(stage,"occupied");break;
+        case "native-park-collision":
+            Directory.CreateDirectory(fixedPath);SetupInstallationTree.CreateMarker(marker,null);
+            var occupied=Path.Combine(root,"existing-exact-name");
+            File.WriteAllText(occupied,"preserve destination");
+            bool noClobber=false;
+            try{SetupInstallationTree.MoveMarkerNoClobber(marker,occupied);}
+            catch(System.ComponentModel.Win32Exception e){noClobber=e.NativeErrorCode==183||e.NativeErrorCode==80;}
+            Assert(noClobber&&File.ReadAllText(marker)==owner&&File.ReadAllText(occupied)=="preserve destination",
+                "native move altered a collision or original marker");
+            break;
         case "native-root-delete":
             Directory.CreateDirectory(fixedPath);SetupInstallationTree.CreateMarker(marker,null);
             SetupInstallationTree.DeleteVerifiedRoot(fixedPath,marker,AllowFixture,Directory.Delete,trace.Add);
-            Assert(!Directory.Exists(fixedPath)&&trace.Count==0,"verified empty native directory was not removed");break;
-        case "native-marker": case "native-marker-swap":
-            Directory.CreateDirectory(fixedPath);SetupInstallationTree.CreateMarker(marker,null);
-            var sections=System.Security.AccessControl.AccessControlSections.Access|System.Security.AccessControl.AccessControlSections.Owner|
-                System.Security.AccessControl.AccessControlSections.Group;
-            var before=File.GetAccessControl(marker,sections).GetSecurityDescriptorSddlForm(sections);
+            Assert(!Directory.Exists(fixedPath)&&Directory.GetFileSystemEntries(root).Length==0&&trace.Count==0,
+                "verified empty native directory or its parked marker remained");break;
+        case "native-marker": case "native-protected-marker": case "native-marker-swap": case "native-new-marker":
+        case "native-park-swap-restore": case "native-park-swap-discard":
+            Directory.CreateDirectory(fixedPath);
+            FileSecurity acl=null;
+            if(test=="native-protected-marker"){
+                acl=new FileSecurity();
+                using(var identity=System.Security.Principal.WindowsIdentity.GetCurrent())
+                    acl.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;"+identity.User.Value+")");
+            }
+            SetupInstallationTree.CreateMarker(marker,acl);
+            var sections=AccessControlSections.Access|AccessControlSections.Owner|AccessControlSections.Group;
+            var markerBytes=File.ReadAllBytes(marker);var markerId=WindowsMarkerId(marker);
+            var before=new RawSecurityDescriptor(File.GetAccessControl(marker,sections).GetSecurityDescriptorBinaryForm(),0);
+            if(acl!=null)Assert((before.ControlFlags&ControlFlags.DiscretionaryAclProtected)!=0,"protected fixture not protected");
             var expected=new IOException("native nonrecursive delete interrupted");
+            bool swapPark=test.StartsWith("native-park-swap-",StringComparison.Ordinal);
+            string displacedMarker=Path.Combine(root,"displaced-marker-fixture");
+            byte[] replacementId=null;
             bool originalError=false;
             try{
                 SetupInstallationTree.DeleteVerifiedRoot(fixedPath,marker,AllowFixture,delegate(string old){
-                    Assert(!File.Exists(marker),"native marker deletion not reached");
+                    Assert(!File.Exists(marker)&&Directory.GetFiles(root,"Desktop.marker-*.tmp").Length==1,"native marker not safely parked");
                     if(test=="native-marker-swap"){
                         Directory.Move(old,other);Directory.CreateDirectory(old);
+                    }
+                    if(test=="native-new-marker")File.WriteAllText(marker,"independent new marker");
+                    if(swapPark){
+                        string originalPark=Directory.GetFiles(root,"Desktop.marker-*.tmp").Single();
+                        File.Move(originalPark,displacedMarker);
+                        // Match the content and regular-file form so only a real
+                        // identity check prevents clobbering someone else's object.
+                        SetupInstallationTree.CreateMarker(originalPark,null);
+                        replacementId=WindowsMarkerId(originalPark);
+                        if(test=="native-park-swap-discard"){Directory.Delete(old,false);return;}
                     }
                     throw expected;
                 },trace.Add);
             }catch(IOException actual){originalError=Object.ReferenceEquals(expected,actual);}
-            Assert(originalError,"native restoration replaced original failure");
-            if(test=="native-marker-swap")Assert(!File.Exists(marker)&&trace.Exists(s=>s.Contains("was replaced")),"substituted path received marker");
-            else Assert(File.ReadAllText(marker)==owner&&File.GetAccessControl(marker,sections).GetSecurityDescriptorSddlForm(sections)==before,"native marker ACL or bytes changed");
+            Assert(originalError==(test!="native-park-swap-discard"),"native cleanup outcome changed original result");
+            var parked=Directory.GetFiles(root,"Desktop.marker-*.tmp");
+            if(swapPark){
+                Assert(!File.Exists(marker)&&parked.Length==1&&WindowsMarkerId(parked[0]).SequenceEqual(replacementId),
+                    "substituted parked marker was returned or deleted");
+                Assert(trace.Exists(s=>s.Contains("marker was replaced")),"parked identity refusal not logged");
+                Assert(WindowsMarkerId(displacedMarker).SequenceEqual(markerId),"original parked object disappeared");
+                RequireSameMarker(displacedMarker,markerBytes,before);
+                break;
+            }
+            if(test=="native-marker-swap"){
+                Assert(!File.Exists(marker)&&trace.Exists(s=>s.Contains("was replaced"))&&parked.Length==1,"substituted path received marker or original was lost");
+            }
+            if(test=="native-new-marker"){
+                Assert(File.ReadAllText(marker)=="independent new marker"&&parked.Length==1&&trace.Exists(s=>s.Contains("marker retained")),
+                    "new marker overwritten or parked original removed");
+            }
+            string originalLocation=(test=="native-marker-swap"||test=="native-new-marker")?parked.Single():marker;
+            if(originalLocation==marker)Assert(parked.Length==0,"restored marker left a duplicate");
+            Assert(WindowsMarkerId(originalLocation).SequenceEqual(markerId),"restored/parked marker was a different file object");
+            RequireSameMarker(originalLocation,markerBytes,before);
             break;
         default:throw new ArgumentException("unknown setup tree fixture");
         }

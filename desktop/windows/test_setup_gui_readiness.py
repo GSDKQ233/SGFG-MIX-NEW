@@ -164,6 +164,9 @@ class SetupBehaviorTests(unittest.TestCase):
     def test_restore_will_not_overwrite_new_marker(self):
         self.variant("tree:dont-overwrite-marker")
 
+    def test_parked_marker_cleanup_failure_keeps_original_file(self):
+        self.variant("tree:park-cleanup-failure")
+
     def check_reparse(self, dangling):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -200,7 +203,9 @@ class SetupBehaviorTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "requires Windows directory handles and ACLs")
     def test_native_marker_remove_restore_acl_and_refuse_replaced_identity(self):
-        for shape in ("native-root-delete", "native-marker", "native-marker-swap"):
+        for shape in ("native-root-delete", "native-marker", "native-protected-marker", "native-marker-swap",
+                      "native-new-marker", "native-park-collision", "native-park-swap-restore",
+                      "native-park-swap-discard"):
             with self.subTest(shape=shape):
                 self.variant("tree:" + shape)
 

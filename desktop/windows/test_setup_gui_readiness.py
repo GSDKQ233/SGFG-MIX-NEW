@@ -22,18 +22,43 @@ class SetupPlacementTests(unittest.TestCase):
     def test_install_checks_before_changes_and_rechecks_after_tray(self):
         src = (SRC / "Setup.cs").read_text(encoding="utf-8")
         body = src[src.index("    static void Install(string client)"):src.index("    static void Remove()")]
-        first = body.index("CheckGuiBeforeChange(true,stage,previous)")
+        first = body.index("CheckGuiBeforeChange(true,stage,out hasLive)")
         quiesce = body.index("QuiesceForSetup(true)")
-        second = body.index("CheckGuiBeforeChange(true,stage,previous)", quiesce)
-        for pattern in ("ServiceRunning(false)", "DeleteOwned(Rollback)", "Directory.Move(", "ClassicEntry(true,"):
+        second = body.index("CheckGuiBeforeChange(true,stage,out hasLive)", quiesce)
+        for pattern in ("ServiceRunning(false)", "MoveOwned(Desktop.Home,backup)", "MoveOwned(stage,Desktop.Home)", "ClassicEntry(true,"):
             self.assertLess(second, body.index(pattern), pattern)
         self.assertLess(first, quiesce)
+        self.assertNotIn("DeleteOwned(Rollback)", body)
+        self.assertLess(body.index("CheckIdle()", quiesce), body.index("ServiceRunning(false)"))
+
+    def test_isolated_backup_restore_and_receipts_outside_rollback_scope(self):
+        src = (SRC / "Setup.cs").read_text(encoding="utf-8")
+        body = src[src.index("    static void Install(string client)"):src.index("    static void CleanupAfter(")]
+        self.assertIn("string backup=SetupInstallationTree.NewBackup(Parent)", body)
+        self.assertIn("ClassicEntry(true,Desktop.Home,old?backup:previous,false)", body)
+        self.assertLess(body.index("MoveOwned(Desktop.Home,stage);stageOwned=true"),
+                        body.index("if(old)MoveOwned(backup,Desktop.Home)"))
+        self.assertLess(body.index("if(old)MoveOwned(backup,Desktop.Home)"),
+                        body.index("if(stopped && HasService())ServiceRunning(true)"))
+        finally_block = body.index("}finally{CleanupAfter")
+        self.assertGreater(body.index("installed-build.txt"), finally_block)
+        self.assertGreater(body.index("FinishBackup(backup,Rollback"), finally_block)
+        self.assertIn("install committed; advisory receipt not updated", body)
+
+    def test_legacy_never_supplies_compatibility_evidence_unless_verified(self):
+        src = (SRC / "Setup.cs").read_text(encoding="utf-8")
+        scope = src[src.index("    static string CheckGuiBeforeChange("):src.index("    static void ClassicEntry(")]
+        self.assertNotIn("CheckGeneration(Rollback,", scope)
+        self.assertIn("install&&hasLive?Desktop.Home:VerifiedLegacy()", scope)
+        self.assertLess(scope.index("if(previousDir==null)return false;"), scope.index("Owned(previousDir);"))
+        self.assertLess(scope.index("RequireFile(candidate,previousDir,SafeAcl)"), scope.index("Wfp.HashFile(candidate)"))
 
     def test_classic_probe_uses_existing_ownership_and_noop_guards(self):
         src = (SRC / "Setup.cs").read_text(encoding="utf-8")
         body = src[src.index("    static void ClassicEntry("):src.index("    static void Install(string client)")]
         probe = body.index('if(preflight){SetupGuiReadiness.Check(entry', body.index("if(!install)return;"))
-        self.assertLess(body.index("if(original!=ClassicHash && !File.Exists(backup))return;"), probe)
+        self.assertLess(body.index("VerifyClassicEntry(dir,entry,hasBackup)"), body.index("Wfp.HashFile(entry)"))
+        self.assertLess(body.index("if(original!=ClassicHash && !hasBackup)return;"), probe)
         self.assertLess(body.index("if(current)return;"), probe)
         self.assertLess(probe, body.index("File.Copy(gui,tmp)"))
 
@@ -48,11 +73,13 @@ class SetupPlacementTests(unittest.TestCase):
     def test_uninstall_checks_before_drop_or_delete(self):
         src = (SRC / "Setup.cs").read_text(encoding="utf-8")
         body = src[src.index("    static void Remove()"):src.index("    static void SetupTrace(")]
-        first = body.index("CheckGuiBeforeChange(false,Desktop.Home,Rollback)")
-        second = body.index("CheckGuiBeforeChange(false,Desktop.Home,Rollback)", body.index("CheckIdle()"))
+        first = body.index("CheckGuiBeforeChange(false,Desktop.Home,out hasLive)")
+        second = body.index("CheckGuiBeforeChange(false,Desktop.Home,out hasLive)", body.index("CheckIdle()"))
         self.assertLess(first, body.index("QuiesceForSetup(false)"))
         for pattern in ("ClassicEntry(false,", "DropService()", "DeleteOwned("):
             self.assertLess(second, body.index(pattern))
+        self.assertIn("if(previous!=null){", body)
+        self.assertNotIn("DeleteOwned(Rollback)", body)
 
 
 class SetupBehaviorTests(unittest.TestCase):
@@ -72,8 +99,8 @@ class SetupBehaviorTests(unittest.TestCase):
                         *[str(SRC / name) for name in SOURCES], str(HERE / "tests/SetupGuiReadinessTests.cs")],
                        check=True, timeout=45)
 
-    def variant(self, name):
-        subprocess.run([*self.runner, str(self.exe), name], check=True, timeout=30)
+    def variant(self, *args):
+        subprocess.run([*self.runner, str(self.exe), *args], check=True, timeout=30)
 
     def test_does_not_modify_existing_file(self):
         self.variant("available")
@@ -99,6 +126,83 @@ class SetupBehaviorTests(unittest.TestCase):
 
     def test_rollback_legacy_gui_file_is_checked(self):
         self.variant("rollback-legacy")
+
+    def test_unverified_legacy_paths_preserved_and_known_good_backup_is_retained(self):
+        for shape in ("unmarked", "wrong-marker", "refused-acl", "marker-directory"):
+            with self.subTest(shape=shape):
+                self.variant("tree:" + shape)
+
+    def test_verified_or_missing_legacy_keeps_normal_fixed_previous(self):
+        for shape in ("normal", "no-legacy"):
+            with self.subTest(shape=shape):
+                self.variant("tree:" + shape)
+
+    def test_file_and_directory_collisions_do_not_clobber(self):
+        for shape in ("collision", "file-collision"):
+            with self.subTest(shape=shape):
+                self.variant("tree:" + shape)
+
+    def test_failures_before_and_after_promotion_restore_exact_previous(self):
+        for shape in ("restore-before", "restore-after"):
+            with self.subTest(shape=shape):
+                self.variant("tree:" + shape)
+
+    def test_unverified_live_cannot_be_treated_as_absent(self):
+        self.variant("tree:live-unmarked")
+
+    def test_marker_survives_failed_child_delete_and_unplanned_entry(self):
+        for shape in ("marker-last", "late-entry"):
+            with self.subTest(shape=shape):
+                self.variant("tree:" + shape)
+
+    def test_postcommit_cleanup_failure_does_not_discard_verified_backup(self):
+        self.variant("tree:cleanup-failure-post-commit")
+
+    def test_final_root_error_restores_marker_with_original_error(self):
+        self.variant("tree:restore-marker")
+
+    def test_restore_will_not_overwrite_new_marker(self):
+        self.variant("tree:dont-overwrite-marker")
+
+    def check_reparse(self, dangling):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target"
+            target.mkdir()
+            (target / "SGFG-Vue.exe").write_text("unmodified", encoding="utf-8")
+            (target / "desktop.owner").write_text("SGFG desktop guard installation v1", encoding="utf-8")
+            link = root / "Desktop.rollback"
+            if os.name == "nt":
+                made = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)],
+                                      capture_output=True, timeout=10)
+                if made.returncode:
+                    self.skipTest("could not create temporary NTFS junction")
+            else:
+                link.symlink_to(target, target_is_directory=True)
+            try:
+                if dangling:
+                    shutil.rmtree(target)
+                self.variant("--reparse", tmp, "dangling" if dangling else "present")
+            finally:
+                if os.name == "nt":
+                    os.rmdir(link)
+                else:
+                    link.unlink()
+
+    def test_regular_and_dangling_reparse_not_used_for_recovery(self):
+        for dangling in (False, True):
+            with self.subTest(dangling=dangling):
+                self.check_reparse(dangling)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows CreateDirectoryW")
+    def test_native_stage_collision_is_refused(self):
+        self.variant("tree:native-stage")
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows directory handles and ACLs")
+    def test_native_marker_remove_restore_acl_and_refuse_replaced_identity(self):
+        for shape in ("native-root-delete", "native-marker", "native-marker-swap"):
+            with self.subTest(shape=shape):
+                self.variant("tree:" + shape)
 
     @unittest.skipUnless(os.name == "nt", "requires Windows executable-image mapping")
     def test_running_image_only_accepted_after_natural_exit(self):

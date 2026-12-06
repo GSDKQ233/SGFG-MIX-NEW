@@ -21,13 +21,14 @@ namespace SgfgDesktop {
 // permission changes, file creation, truncation or writes. Check current readiness,
 // not the identity of a possible lock holder (it may be an unrelated file scanner).
 internal static class SetupGuiReadiness {
-    internal static void CheckGeneration(string root,string location,Action<string> owned,Action<string,string> directChild) {
-        if(!Directory.Exists(root))return;
+    internal static bool CheckGeneration(string root,string location,Action<string> owned,Action<string,string> directChild) {
+        if(!SetupInstallationTree.Exists(root))return false;
         owned(root);
         foreach(string name in new[]{"SGFG-Vue.exe","SGFG-GUI.exe"}){
             string path=Path.Combine(root,name);directChild(path,root);
             Check(path,location);
         }
+        return true;
     }
     internal static void Check(string path,string location) {
         const int maxAttempts=5;
@@ -49,8 +50,197 @@ internal static class SetupGuiReadiness {
         }
     }
 }
+// The fixed backup is optional. Only an authenticated ordinary installation,
+// never a name or an unchecked legacy folder, is authority to move or delete.
+internal static class SetupInstallationTree {
+    internal const string MarkerName="desktop.owner";
+    internal const string MarkerValue="SGFG desktop guard installation v1";
+    [StructLayout(LayoutKind.Sequential)] struct SecurityAttributes {
+        internal int Length;internal IntPtr Descriptor;internal int InheritHandle;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct FileInformation {
+        internal FileAttributes Attributes;
+        internal System.Runtime.InteropServices.ComTypes.FILETIME Created,Accessed,Written;
+        internal uint Volume,SizeHigh,SizeLow,Links,IndexHigh,IndexLow;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct FileIdentity {internal ulong Volume,Low,High;}
+    const int FileIdInfo=18;
+    [DllImport("kernel32.dll",EntryPoint="CreateDirectoryW",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
+    static extern bool CreateDirectory(string path,ref SecurityAttributes security);
+    [DllImport("kernel32.dll",EntryPoint="CreateFileW",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
+    static extern Microsoft.Win32.SafeHandles.SafeFileHandle OpenFile(string path,uint access,uint share,IntPtr security,uint disposition,uint flags,IntPtr template);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file,out FileInformation info);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(Microsoft.Win32.SafeHandles.SafeFileHandle file,int type,out FileIdentity id,uint size);
+
+    static bool ReadAttrs(string path,out FileAttributes attrs){
+        try{attrs=File.GetAttributes(path);return true;}
+        catch(FileNotFoundException){}
+        catch(DirectoryNotFoundException){}
+        attrs=0;return false;
+    }
+    internal static bool Exists(string path){FileAttributes attrs;return ReadAttrs(path,out attrs);}
+    internal static void CheckChild(string path,string parent){
+        if(!String.Equals(Path.GetDirectoryName(Path.GetFullPath(path)),Path.GetFullPath(parent),StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Unexpected installation path.");
+        FileAttributes attrs;
+        if(ReadAttrs(path,out attrs)&&(attrs&FileAttributes.ReparsePoint)!=0)
+            throw new IOException("Reparse point refused: "+path);
+    }
+    static bool PlainDirectory(FileAttributes attrs){return (attrs&(FileAttributes.Directory|FileAttributes.ReparsePoint))==FileAttributes.Directory;}
+    internal static void RequireFile(string path,string parent,Action<string> verifyAcl){
+        CheckChild(path,parent);
+        if((File.GetAttributes(path)&(FileAttributes.Directory|FileAttributes.ReparsePoint))!=0)
+            throw new IOException("Regular installation file required: "+path);
+        verifyAcl(path);
+    }
+    internal static void RequireOwned(string path,string parent,Action<string> verifyAcl){
+        CheckChild(path,parent);
+        if(!PlainDirectory(File.GetAttributes(path)))throw new IOException("Installation directory required: "+path);
+        verifyAcl(path);
+        string marker=Path.Combine(path,MarkerName);
+        RequireFile(marker,path,verifyAcl);
+        if(File.ReadAllText(marker)!=MarkerValue)throw new IOException("Foreign installation folder: "+path);
+    }
+    enum OptionalState{Absent,Owned,Unverified}
+    static OptionalState InspectOptional(string path,string parent,Action<string> verifyAcl,Action<string> trace){
+        try{
+            if(!Exists(path))return OptionalState.Absent;
+            RequireOwned(path,parent,verifyAcl);return OptionalState.Owned;
+        }catch(IOException e){trace("legacy rollback left untouched: "+e.Message);}
+         catch(UnauthorizedAccessException e){trace("legacy rollback left untouched: "+e.Message);}
+         catch(System.Security.SecurityException e){trace("legacy rollback left untouched: "+e.Message);}
+        return OptionalState.Unverified;
+    }
+    internal static string VerifiedOptional(string path,string parent,Action<string> verifyAcl,Action<string> trace){
+        return InspectOptional(path,parent,verifyAcl,trace)==OptionalState.Owned?path:null;
+    }
+    internal static void CreateFreshDirectory(string path,string parent,string sddl){
+        CheckChild(path,parent);
+        using(var mem=new Memory()){
+            var security=new SecurityAttributes{Length=Marshal.SizeOf(typeof(SecurityAttributes)),Descriptor=mem.Security(sddl,false)};
+            // CreateDirectoryW, unlike Directory.CreateDirectory, does not adopt a collision.
+            if(!CreateDirectory(path,ref security))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),"Could not create a new installation stage.");
+        }
+    }
+    internal static void CreateMarker(string marker,FileSecurity acl){
+        // Never truncate an existing marker, including one that appeared during recovery.
+        using(var file=acl==null?new FileStream(marker,FileMode.CreateNew,FileAccess.Write,FileShare.None):
+            new FileStream(marker,FileMode.CreateNew,FileSystemRights.Write,FileShare.None,4096,FileOptions.None,acl))
+        using(var writer=new StreamWriter(file,new UTF8Encoding(false)))writer.Write(MarkerValue);
+    }
+    internal static string NewBackup(string parent){return Path.Combine(parent,"Desktop.rollback-"+Guid.NewGuid().ToString("N"));}
+    internal static void MoveOwned(string source,string dest,string parent,Action<string> verifyAcl){
+        RequireOwned(source,parent,verifyAcl);CheckChild(dest,parent);
+        if(Exists(dest))throw new IOException("Installation destination is already occupied: "+dest);
+        // Windows Directory.Move also refuses an occupied destination after this check.
+        Directory.Move(Path.GetFullPath(source),Path.GetFullPath(dest));
+    }
+    static void PlanCleanup(string folder,string marker,Action<string> verifyAcl,List<Tuple<string,bool>> plan){
+        foreach(string entry in Directory.EnumerateFileSystemEntries(folder)){
+            if(String.Equals(entry,marker,StringComparison.OrdinalIgnoreCase))continue;
+            CheckChild(entry,folder);var attrs=File.GetAttributes(entry);
+            if((attrs&FileAttributes.ReparsePoint)!=0)throw new IOException("Reparse point refused: "+entry);
+            verifyAcl(entry);
+            bool dir=PlainDirectory(attrs);
+            if(dir)PlanCleanup(entry,marker,verifyAcl,plan);
+            plan.Add(Tuple.Create(entry,dir));
+        }
+    }
+    internal static void DeleteOwned(string path,string parent,Action<string> verifyAcl,Action<string> deleteFile,Action<string,string> removeRoot){
+        RequireOwned(path,parent,verifyAcl);
+        string marker=Path.Combine(path,MarkerName);
+        var plan=new List<Tuple<string,bool>>();
+        PlanCleanup(path,marker,verifyAcl,plan);
+        foreach(var item in plan){
+            CheckChild(item.Item1,Path.GetDirectoryName(item.Item1));var attrs=File.GetAttributes(item.Item1);
+            if((attrs&FileAttributes.ReparsePoint)!=0||PlainDirectory(attrs)!=item.Item2)
+                throw new IOException("Installation entry changed before cleanup: "+item.Item1);
+            verifyAcl(item.Item1);
+            if(item.Item2)Directory.Delete(item.Item1,false);else deleteFile(item.Item1);
+        }
+        RequireOwned(path,parent,verifyAcl);
+        var remaining=Directory.GetFileSystemEntries(path);
+        if(remaining.Length!=1||!String.Equals(remaining[0],marker,StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Unexpected entries remain; refusing to remove the ownership marker: "+path);
+        removeRoot(path,marker); // marker is last, and the final removal must not recurse
+    }
+    static Microsoft.Win32.SafeHandles.SafeFileHandle OpenDirectory(string path,bool shareDelete,out FileIdentity id){
+        // FILE_READ_ATTRIBUTES, FILE_SHARE_READ|WRITE[|DELETE], OPEN_EXISTING,
+        // FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT (do not follow links).
+        var handle=OpenFile(path,0x80,shareDelete?7u:3u,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
+        try{
+            FileInformation info;
+            if(handle.IsInvalid||!GetFileInformationByHandle(handle,out info))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),"Could not check cleanup directory.");
+            if(!PlainDirectory(info.Attributes))throw new IOException("Cleanup target is not a regular directory.");
+            // FILE_ID_INFO supplies a 128-bit ID, also suitable for ReFS.
+            if(!GetFileInformationByHandleEx(handle,FileIdInfo,out id,(uint)Marshal.SizeOf(typeof(FileIdentity))))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),"Could not verify cleanup directory identity.");
+            return handle;
+        }catch{handle.Dispose();throw;}
+    }
+    static void SameDirectory(FileIdentity original,FileIdentity current){
+        if(current.Volume!=original.Volume||current.High!=original.High||current.Low!=original.Low)
+            throw new IOException("Cleanup directory was replaced; refusing to change its marker.");
+    }
+    internal static void RemoveMarkerLast(string path,string marker,Action<string> deleteFile,Action<string> removeRoot,
+                                          Action<string> restoreMarker,Action<string> trace){
+        deleteFile(marker);
+        try{removeRoot(path);}
+        catch{
+            try{restoreMarker(marker);trace("ownership marker restored after root cleanup failed: "+path);}
+            catch(Exception restore){trace("ownership marker not restored: "+restore.Message);}
+            throw;
+        }
+    }
+    internal static void DeleteVerifiedRoot(string path,string marker,Action<string> verifyAcl,Action<string> removeRoot,Action<string> trace){
+        FileIdentity original;
+        string parent=Path.GetDirectoryName(path);
+        using(OpenDirectory(path,true,out original)){
+            FileSecurity acl=null;
+            RemoveMarkerLast(path,marker,delegate(string name){
+                FileIdentity current;
+                using(OpenDirectory(path,false,out current)){
+                    SameDirectory(original,current);
+                    RequireOwned(path,parent,verifyAcl);
+                    var remaining=Directory.GetFileSystemEntries(path);
+                    if(remaining.Length!=1||!String.Equals(remaining[0],name,StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("Unexpected entries remain; refusing to remove the ownership marker: "+path);
+                    acl=File.GetAccessControl(name,AccessControlSections.Access|AccessControlSections.Owner|AccessControlSections.Group);
+                    File.Delete(name);
+                }
+            },removeRoot,delegate(string name){
+                FileIdentity current;
+                // The old open handle keeps its file ID from being recycled.
+                // Also block a normal rename while opening the new marker.
+                using(OpenDirectory(path,false,out current)){
+                    SameDirectory(original,current);verifyAcl(path);
+                    if(Directory.GetFileSystemEntries(path).Length!=0)
+                        throw new IOException("Nonempty cleanup directory left untouched; refusing to restore its marker.");
+                    CreateMarker(name,acl);
+                }
+            },trace);
+        }
+    }
+    internal static void FinishBackup(string backup,string legacy,string parent,Action<string> verifyAcl,Action<string> deleteOwned,Action<string> trace){
+        // This is post-commit housekeeping. Retain the known-good previous
+        // generation when the old fixed path can't be reused. Never sweep names.
+        try{
+            RequireOwned(backup,parent,verifyAcl);
+            var state=InspectOptional(legacy,parent,verifyAcl,trace);
+            if(state==OptionalState.Unverified){
+                trace("verified previous generation retained at "+Path.GetFileName(backup));
+                return;
+            }
+            if(state==OptionalState.Owned)deleteOwned(legacy);
+            MoveOwned(backup,legacy,parent,verifyAcl);
+        }catch(Exception e){trace("post-install backup housekeeping incomplete for "+Path.GetFileName(backup)+": "+e.Message);}
+    }
+}
 internal static class Setup {
-    const string Marker="SGFG desktop guard installation v1";
     const string PyHash="4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3";
     const string OmhyHash="b937e28bcdae7294e5bcb75fdc4fd165bb8c570dc806c4dee02bbdd97849f886";
     const string ClientName="oh-my-hysteria-windows-amd64.exe";
@@ -72,10 +262,7 @@ internal static class Setup {
     [StructLayout(LayoutKind.Sequential)] struct ScAction{internal uint Type,Delay;}
     [StructLayout(LayoutKind.Sequential)] struct Recovery{internal uint Reset;internal IntPtr Reboot,Command;internal uint Count;internal IntPtr Actions;}
     static void Win(bool success,string text){if(!success)throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),text+" (Win32 "+Marshal.GetLastWin32Error()+")");}
-    static void DirectChild(string path,string parent){
-        if(!String.Equals(Path.GetDirectoryName(Path.GetFullPath(path)),Path.GetFullPath(parent),StringComparison.OrdinalIgnoreCase))throw new IOException("Unexpected installation path.");
-        if((Directory.Exists(path)||File.Exists(path))&&(File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)throw new IOException("Reparse point refused: "+path);
-    }
+    static void DirectChild(string path,string parent){SetupInstallationTree.CheckChild(path,parent);}
     static void SafeAcl(string path){
         if((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)throw new IOException("Link in protected path: "+path);
         FileSystemSecurity sd=Directory.Exists(path)?(FileSystemSecurity)Directory.GetAccessControl(path):File.GetAccessControl(path);
@@ -92,15 +279,22 @@ internal static class Setup {
         }
         SafeAcl(path);
     }
-    static void Stamp(string path){File.WriteAllText(Path.Combine(path,"desktop.owner"),Marker,new UTF8Encoding(false));}
-    static void Owned(string path){DirectChild(path,Parent);SafeAcl(path);string m=Path.Combine(path,"desktop.owner");DirectChild(m,path);
-        if(File.ReadAllText(m)!=Marker)throw new IOException("Foreign installation folder: "+path);}
+    static void StampNewStage(string path){
+        var sec=new FileSecurity();sec.SetSecurityDescriptorSddlForm(FileSd);
+        SetupInstallationTree.CreateMarker(Path.Combine(path,SetupInstallationTree.MarkerName),sec);
+    }
+    static void Owned(string path){SetupInstallationTree.RequireOwned(path,Parent,SafeAcl);}
+    static void MoveOwned(string source,string dest){SetupInstallationTree.MoveOwned(source,dest,Parent,SafeAcl);}
+    static string VerifiedLegacy(){return SetupInstallationTree.VerifiedOptional(Rollback,Parent,SafeAcl,SetupTrace);}
     static void Walk(string path,Action<string,bool> apply){
         foreach(var entry in Directory.EnumerateFileSystemEntries(path)){
             DirectChild(entry,path);bool dir=Directory.Exists(entry);apply(entry,dir);if(dir)Walk(entry,apply);
         }
     }
-    static void DeleteOwned(string path){Owned(path);Walk(path,delegate(string entry,bool dir){});Directory.Delete(Path.GetFullPath(path),true);}
+    static void DeleteOwned(string path){
+        SetupInstallationTree.DeleteOwned(path,Parent,SafeAcl,File.Delete,
+            delegate(string folder,string marker){SetupInstallationTree.DeleteVerifiedRoot(folder,marker,SafeAcl,Directory.Delete,SetupTrace);});
+    }
     static void SealTree(string path){
         Walk(path,delegate(string entry,bool isDir){
             if(isDir){var sec=new DirectorySecurity();sec.SetSecurityDescriptorSddlForm(DirSd);Directory.SetAccessControl(entry,sec);}
@@ -227,28 +421,50 @@ internal static class Setup {
         return proof;
     }
     const string ClassicHash="76fd23af8a22c1386edfd6c4948c72d90e881ae360e431d81196d4225a9b4f57";
-    // For an upgrade, inspect both fixed, owned desktop generations. An executable
-    // open from a rollback directory can block cleanup even if the live GUI is closed.
-    static void CheckGuiBeforeChange(bool install,string candidateDir,string previousDir){
-        SetupGuiReadiness.CheckGeneration(Desktop.Home,"当前安装目录",Owned,DirectChild);
-        SetupGuiReadiness.CheckGeneration(Rollback,"旧版回退目录",Owned,DirectChild);
-        // Reuse ClassicEntry's exact ownership/hash gates: do not interrupt an
-        // independent SGFG-NG distribution or demand exit for a no-op replacement.
-        if(install||File.Exists(Path.Combine(candidateDir,"SGFG-Vue.exe")))
+    // Only live GUI and the verified alias can block cutover; a stale fixed
+    // backup isn't part of this transaction and must not be probed as payload.
+    static string CheckGuiBeforeChange(bool install,string candidateDir,out bool hasLive){
+        hasLive=SetupGuiReadiness.CheckGeneration(Desktop.Home,"当前安装目录",Owned,DirectChild);
+        string previousDir=install&&hasLive?Desktop.Home:VerifiedLegacy();
+        if(install||(hasLive&&SetupInstallationTree.Exists(Path.Combine(candidateDir,"SGFG-Vue.exe"))))
             ClassicEntry(install,candidateDir,previousDir,true);
+        return previousDir;
+    }
+    static bool MatchesPriorGui(string previousDir,string digest){
+        if(previousDir==null)return false;
+        Owned(previousDir);
+        foreach(string name in new[]{"SGFG-GUI.exe","SGFG-Vue.exe"}){
+            string candidate=Path.Combine(previousDir,name);
+            if(!SetupInstallationTree.Exists(candidate))continue;
+            SetupInstallationTree.RequireFile(candidate,previousDir,SafeAcl);
+            if(Wfp.HashFile(candidate)==digest)return true;
+        }
+        return false;
+    }
+    static bool VerifyClassicEntry(string dir,string entry,bool hasBackup){
+        try{SafeAcl(dir);SetupInstallationTree.RequireFile(entry,dir,SafeAcl);return true;}
+        catch(IOException){if(hasBackup)throw;}
+        catch(UnauthorizedAccessException){if(hasBackup)throw;}
+        catch(System.Security.SecurityException){if(hasBackup)throw;}
+        SetupTrace("unverified independent classic entry left untouched");
+        return false;
     }
     static void ClassicEntry(bool install,string guiDir,string previousDir,bool preflight){
         string dir=Path.Combine(Parent,"SGFG-NG"),entry=Path.Combine(dir,"sgfg-ng.exe"),
                backup=Path.Combine(dir,"sgfg-ng-classic.exe"),gui=Path.Combine(guiDir,"SGFG-Vue.exe");
-        if(!File.Exists(entry))return;
+        if(!SetupInstallationTree.Exists(dir))return;
+        DirectChild(dir,Parent);
+        if(!SetupInstallationTree.Exists(entry))return;
+        bool hasBackup=SetupInstallationTree.Exists(backup);
+        if(!VerifyClassicEntry(dir,entry,hasBackup))return;
         string original=Wfp.HashFile(entry);
-        if(original!=ClassicHash && !File.Exists(backup))return; // different independent distribution
-        SafeAcl(dir);DirectChild(entry,dir);DirectChild(backup,dir);SafeAcl(entry);
-        if(File.Exists(backup)){
-            SafeAcl(backup);
+        if(original!=ClassicHash && !hasBackup)return; // different independent distribution
+        if(hasBackup){
+            SetupInstallationTree.RequireFile(backup,dir,SafeAcl);
             if(Wfp.HashFile(backup)!=ClassicHash)throw new InvalidDataException("Existing classic GUI backup has changed.");
+            SetupInstallationTree.RequireFile(gui,guiDir,SafeAcl);
             bool current=original==Wfp.HashFile(gui);
-            if(!current && !new[]{"SGFG-GUI.exe","SGFG-Vue.exe"}.Any(n=>File.Exists(Path.Combine(previousDir,n))&&Wfp.HashFile(Path.Combine(previousDir,n))==original))
+            if(!current && !MatchesPriorGui(previousDir,original))
                 throw new InvalidDataException("Existing GUI entry belongs to a different installation.");
             if(!install){
                 if(preflight){SetupGuiReadiness.Check(entry,"兼容入口");SetupGuiReadiness.Check(backup,"经典版备份");}
@@ -259,9 +475,10 @@ internal static class Setup {
         }
         if(!install)return;
         if(preflight){SetupGuiReadiness.Check(entry,"兼容入口");return;}
+        SetupInstallationTree.RequireFile(gui,guiDir,SafeAcl);
         string tmp=Path.Combine(dir,".sgfg-entry-"+Guid.NewGuid().ToString("N")+".tmp");
         Exception primary=null;
-        try {File.Copy(gui,tmp);File.Replace(tmp,entry,File.Exists(backup)?null:backup);}
+        try {File.Copy(gui,tmp);File.Replace(tmp,entry,hasBackup?null:backup);}
         catch(Exception e){primary=e;throw;}
         finally {CleanupAfter("classic-temp",primary,delegate{if(File.Exists(tmp))File.Delete(tmp);});}
     }
@@ -270,27 +487,27 @@ internal static class Setup {
         if(Wfp.HashFile(Wfp.Backend)!=Wfp.BackendSha)throw new InvalidDataException("Unexpected sing-box binary.");
         SecureDir(Desktop.Shared,Path.GetDirectoryName(Desktop.Shared));
         string stage=Path.Combine(Parent,"Desktop.stage-"+Guid.NewGuid().ToString("N"));
-        SecureDir(stage,Parent);Stamp(stage);
-        bool old=false,promoted=false,existing=false,stopped=false;
+        string backup=SetupInstallationTree.NewBackup(Parent);
+        bool old=false,promoted=false,existing=false,stopped=false,stageOwned=false,hasLive;
+        Dictionary<string,object> proofData;
         Exception primary=null;
         string phase="stage-payload";
         try{
+            SetupInstallationTree.CreateFreshDirectory(stage,Parent,DirSd);
+            SafeAcl(stage);StampNewStage(stage);stageOwned=true;
             Stage(stage,client);
-            string previous=Directory.Exists(Desktop.Home)?Desktop.Home:Rollback;
-            phase="check-gui";CheckGuiBeforeChange(true,stage,previous);
+            phase="check-gui";CheckGuiBeforeChange(true,stage,out hasLive);
             phase="quiesce";QuiesceForSetup(true);CheckIdle();
-            // Close the tray launch race as far as possible without killing processes,
-            // retaining file handles across renames or weakening the directory ACL.
-            phase="recheck-gui";CheckGuiBeforeChange(true,stage,previous);
+            phase="recheck-gui";string previous=CheckGuiBeforeChange(true,stage,out hasLive);
             phase="stop-guard";existing=HasService();if(existing){ServiceRunning(false);stopped=true;}
-            if(Directory.Exists(Desktop.Home)){
-                phase="remove-old-rollback";Owned(Desktop.Home);if(Directory.Exists(Rollback))DeleteOwned(Rollback);
-                phase="backup-live";DirectChild(Rollback,Parent);Directory.Move(Path.GetFullPath(Desktop.Home),Path.GetFullPath(Rollback));old=true;
+            if(hasLive){
+                phase="backup-live";SetupTrace("previous generation reserved at "+Path.GetFileName(backup));
+                MoveOwned(Desktop.Home,backup);old=true;
             }
-            phase="promote-stage";Owned(stage);DirectChild(Desktop.Home,Parent);Directory.Move(Path.GetFullPath(stage),Path.GetFullPath(Desktop.Home));promoted=true;
+            phase="promote-stage";MoveOwned(stage,Desktop.Home);stageOwned=false;promoted=true;
             phase="validate-kernel";
             SetupTrace("validating staged WFP policy and scoped kernel behavior");
-            var proofData=InstalledDiagnostic(false);
+            proofData=InstalledDiagnostic(false);
             SetupTrace("registering Windows service");
             phase="register-guard";SetService(!existing);
             if(!EventLog.SourceExists(Control.Service))EventLog.CreateEventSource(Control.Service,"Application");
@@ -303,26 +520,31 @@ internal static class Setup {
             }
             if(!available)throw new InvalidOperationException("Guard service started without a verified idle policy.",why);
             SetupTrace("SCM and authenticated guard pipe passed");
-            phase="save-receipt";proofData["servicePeerVerified"]=true;
-            Diagnostics.SaveReport(proofData);
-            File.WriteAllText(Path.Combine(Desktop.Shared,"installed-build.txt"),Wfp.HashFile(Desktop.Exe),Encoding.ASCII);
-            phase="replace-classic-entry";ClassicEntry(true,Desktop.Home,Rollback,false);
+            phase="replace-classic-entry";ClassicEntry(true,Desktop.Home,old?backup:previous,false);
         }catch(Exception e){
             primary=e;
             SetupTrace("install["+phase+"] failed: "+e);
             try{
                 if(promoted){
                     if(HasService()){if(existing)ServiceRunning(false);else DropService();}
-                    DeleteOwned(Desktop.Home);
+                    // Move the candidate away before doing any fallible recursive cleanup.
+                    MoveOwned(Desktop.Home,stage);stageOwned=true;
                 }
-                if(old){Owned(Rollback);DirectChild(Desktop.Home,Parent);Directory.Move(Path.GetFullPath(Rollback),Path.GetFullPath(Desktop.Home));}
+                if(old)MoveOwned(backup,Desktop.Home);
                 if(stopped && HasService())ServiceRunning(true);
             }catch(Exception undo){
                 SetupTrace("rollback after install["+phase+"] failed: "+undo);
                 throw new InvalidOperationException("安装失败 ["+phase+"]: "+e.Message+"；自动回退也失败，请保留安装日志。",e);
             }
             throw new InvalidOperationException("安装失败 ["+phase+"]: "+e.Message,e);
-        }finally{CleanupAfter("stage after install["+phase+"]",primary,delegate{if(Directory.Exists(stage))DeleteOwned(stage);});}
+        }finally{CleanupAfter("stage after install["+phase+"]",primary,delegate{if(stageOwned)DeleteOwned(stage);});}
+        // Machine commit is complete. A stale advisory receipt or failed
+        // housekeeping must not undo a successful classic entry replacement.
+        try{
+            proofData["servicePeerVerified"]=true;Diagnostics.SaveReport(proofData);
+            File.WriteAllText(Path.Combine(Desktop.Shared,"installed-build.txt"),Wfp.HashFile(Desktop.Exe),Encoding.ASCII);
+        }catch(Exception e){SetupTrace("install committed; advisory receipt not updated: "+e.Message);}
+        if(old)SetupInstallationTree.FinishBackup(backup,Rollback,Parent,SafeAcl,DeleteOwned,SetupTrace);
     }
     static void CleanupAfter(string location,Exception primary,Action cleanup){
         try{cleanup();}
@@ -332,12 +554,22 @@ internal static class Setup {
         }
     }
     static void Remove(){
-        CheckGuiBeforeChange(false,Desktop.Home,Rollback);
-        QuiesceForSetup(false);CheckIdle();CheckGuiBeforeChange(false,Desktop.Home,Rollback);
-        if(File.Exists(Path.Combine(Desktop.Home,"SGFG-Vue.exe")))ClassicEntry(false,Desktop.Home,Rollback,false);
+        if(!SetupInstallationTree.Exists(Parent)){
+            if(HasService())throw new IOException("Guard exists without its installation directory.");
+            return;
+        }
+        SafeAcl(Parent);
+        bool hasLive;
+        CheckGuiBeforeChange(false,Desktop.Home,out hasLive);
+        QuiesceForSetup(false);CheckIdle();
+        string previous=CheckGuiBeforeChange(false,Desktop.Home,out hasLive);
+        if(hasLive&&SetupInstallationTree.Exists(Path.Combine(Desktop.Home,"SGFG-Vue.exe")))ClassicEntry(false,Desktop.Home,previous,false);
         if(HasService())DropService();
-        if(Directory.Exists(Desktop.Home))DeleteOwned(Desktop.Home);
-        if(Directory.Exists(Rollback))DeleteOwned(Rollback);
+        if(hasLive)DeleteOwned(Desktop.Home);
+        if(previous!=null){
+            try{DeleteOwned(previous);}
+            catch(Exception e){SetupTrace("uninstall legacy backup left in place: "+e.Message);}
+        }
     }
     static void SetupTrace(string message){
         try{SafeAcl(Desktop.Shared);File.AppendAllText(Path.Combine(Desktop.Shared,"machine-setup.log"),DateTimeOffset.Now.ToString("o")+" "+message+Environment.NewLine,new UTF8Encoding(false));}catch{}

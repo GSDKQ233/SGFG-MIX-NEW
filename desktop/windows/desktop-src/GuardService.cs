@@ -76,16 +76,14 @@ namespace SgfgDesktop
         }
         void ForgetBackend()
         {
-            if (backend != null)
-            {
-                backend.Dispose();
-                backend = null;
-            }
-            if (imageLock != null)
-            {
-                imageLock.Dispose();
-                imageLock = null;
-            }
+            // Detach first. A failed handle close must not leave a disposed
+            // Process for a later explicit recovery to inspect.
+            var oldProcess = backend;
+            var oldLock = imageLock;
+            backend = null;
+            imageLock = null;
+            try { if (oldProcess != null) oldProcess.Dispose(); }
+            finally { if (oldLock != null) oldLock.Dispose(); }
         }
         void Seal(string why)
         {
@@ -198,6 +196,47 @@ namespace SgfgDesktop
             if (id == 0 || id != lease)
                 throw new InvalidOperationException("not this TUN control session");
         }
+        static Link WaitForTun(Process process)
+        {
+            var clock = Stopwatch.StartNew();
+            InvalidOperationException pending = null;
+            do
+            {
+                if (process.HasExited)
+                    throw new InvalidOperationException("sing-box exited before SGFG TUN became ready");
+                if (Link.ClashOwnsRoute())
+                    throw new InvalidOperationException("Mihomo owns a default route");
+                try
+                {
+                    var link = Link.Tun();
+                    if (!Link.DefaultRoutes().Contains(link.Index))
+                        throw new InvalidOperationException("SGFG default route is missing");
+                    return link;
+                }
+                catch (InvalidOperationException ex)
+                {
+                    pending = ex;
+                }
+                Thread.Sleep(100);
+            } while (clock.Elapsed < TimeSpan.FromSeconds(5));
+            throw new InvalidOperationException("SGFG TUN readiness timed out: " + pending.Message, pending);
+        }
+
+        // Framework Process.Exited can run while holding the Process monitor.
+        // Never take the guard gate under that monitor: RELEASE/Dispose holds the
+        // gate while it queries or disposes the same Process. Recheck the captured
+        // instance and phase on a separate work item; Tick still polls independently.
+        internal static void QueueBackendExit(object gate, Func<bool> remainsActive, Action withdraw)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                lock (gate)
+                {
+                    if (remainsActive()) withdraw();
+                }
+            });
+        }
+
         internal void Ready(long id, int supervisor, int pid)
         {
             lock (gate)
@@ -209,9 +248,6 @@ namespace SgfgDesktop
                 {
                     if (Link.ClashOwnsRoute())
                         throw new InvalidOperationException("Mihomo owns a default route");
-                    tun = Link.Tun();
-                    if (!Link.DefaultRoutes().Contains(tun.Index))
-                        throw new InvalidOperationException("SGFG default route is missing");
                     imageLock = File.Open(Wfp.Backend, FileMode.Open, FileAccess.Read, FileShare.Read);
                     if (Wfp.HashFile(Wfp.Backend) != Wfp.BackendSha)
                         throw new InvalidOperationException("sing-box image changed");
@@ -220,14 +256,16 @@ namespace SgfgDesktop
                        Control.ParentId(backend) != supervisor || backend.HasExited)
                         throw new InvalidOperationException("unrelated backend process");
                     RequireSoleBackend(pid);
+                    // The loopback listener can appear before Windows finishes creating and
+                    // configuring Wintun. Keep the persistent barrier in place while waiting.
+                    tun = WaitForTun(backend);
+                    if (Link.Physical(wan.Index).Luid != wan.Luid)
+                        throw new InvalidOperationException("physical uplink changed during TUN setup");
                     var watched = backend;
                     watched.Exited += delegate
                     {
-                        lock (gate)
-                        {
-                            if (backend == watched && phase == "ACTIVE")
-                                Seal("backend terminated");
-                        }
+                        QueueBackendExit(gate, () => Object.ReferenceEquals(backend, watched) && phase == "ACTIVE",
+                                         () => Seal("backend terminated"));
                     };
                     watched.EnableRaisingEvents = true;
                     live = new Wfp(true, false);
@@ -294,17 +332,38 @@ namespace SgfgDesktop
             }
         }
 
+        internal static void CommitRemoval(Action remove, Action reportIdle, Action closeSession, Action<bool> auditCloseFailure)
+        {
+            bool committed = false;
+            try
+            {
+                // Wfp.Remove returns only after its removal transaction commits.
+                remove();
+                committed = true;
+                reportIdle();
+            }
+            finally
+            {
+                try { closeSession(); }
+                catch (Exception) { auditCloseFailure(committed); }
+            }
+        }
+        void RemoveBarrierAndReportIdle()
+        {
+            var w = new Wfp(false, false);
+            CommitRemoval(w.Remove, delegate { lease = 0; Set("IDLE"); }, w.Dispose,
+                committed => Audit(committed
+                    ? "TUN guard: closing the WFP session failed after committed removal; Guard remains IDLE."
+                    : "TUN guard: closing the WFP session also failed before removal committed."));
+        }
         internal void Release(long id)
         {
             lock (gate)
             {
                 Owner(id);
                 RequireRetired();
-                using (var w = new Wfp(false, false))
-                    w.Remove();
                 ForgetBackend();
-                lease = 0;
-                Set("IDLE");
+                RemoveBarrierAndReportIdle();
             }
         }
         internal void Gone(long id)
@@ -342,10 +401,8 @@ namespace SgfgDesktop
                     }
                 }
                 CloseLive();
-                using (var w = new Wfp(false, false))
-                    w.Remove();
                 ForgetBackend();
-                Set("IDLE");
+                RemoveBarrierAndReportIdle();
             }
         }
         public void Dispose()

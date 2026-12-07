@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
@@ -74,6 +75,53 @@ var allowedManagement = map[string]bool{
 	"geo-settings": true, "geo-now": true, "geo-undo": true,
 }
 var desktopNodeID = regexp.MustCompile("^[A-Z0-9][A-Z0-9_-]{0,23}$")
+var desktopSessionID = regexp.MustCompile("^[a-f0-9]{32}$")
+
+func desktopMayElevate(action string) bool {
+	return action == "start-tun" || action == "stop-tun" || action == "recover" || action == "sync-protected"
+}
+
+// IDs select a target only; the installed controller checks authority and the live object again.
+func desktopStopArgs(action, payload string) ([]string, error) {
+	var target struct {
+		Session    string `json:"session"`
+		Generation string `json:"generation"`
+	}
+	if json.Unmarshal([]byte(payload), &target) != nil || !desktopSessionID.MatchString(target.Session) {
+		return nil, errors.New("无法确认要断开的连接，未发送断开请求。")
+	}
+	if action == "stop-tun" && desktopSessionID.MatchString(target.Generation) {
+		return []string{"stop-tun", target.Session, target.Generation}, nil
+	}
+	if action == "stop" && target.Generation == "" {
+		return []string{"stop", "--local-session", target.Session}, nil
+	}
+	return nil, errors.New("无法确认断开方式，未发送断开请求。")
+}
+
+func desktopCommandFailure(action string, code int, stderr []byte, err error) (string, error) {
+	if desktopMayElevate(action) && code == 1223 { // Win32 ERROR_CANCELLED
+		return `{"outcome":"elevation-cancelled"}`, nil
+	}
+	raw := bytes.TrimSpace(stderr)
+	if !utf8.Valid(raw) {
+		return "", fmt.Errorf("桌面服务返回了无法读取的错误信息（退出码 %d）。请查看当前连接和守护状态。", code)
+	}
+	if len(raw) > 1100 {
+		n := 1100
+		for !utf8.RuneStart(raw[n]) {
+			n--
+		}
+		return "", errors.New(string(raw[:n]) + "…")
+	}
+	if len(raw) > 0 {
+		return "", errors.New(string(raw))
+	}
+	if desktopMayElevate(action) && code >= 0 {
+		return "", fmt.Errorf("操作没有完成（退出码 %d）。请查看当前连接和守护状态。", code)
+	}
+	return "", fmt.Errorf("操作没有完成：%w", err)
+}
 
 func (s *DesktopService) Dispatch(action string, payload string) (string, error) {
 	home, err := desktopHome()
@@ -98,8 +146,19 @@ func (s *DesktopService) Dispatch(action string, payload string) (string, error)
 	switch {
 	case api:
 		args = append(args, "manage", action)
-	case action == "status" || action == "stop":
+	case action == "status":
 		args = append(args, action)
+	case action == "stop" || action == "stop-tun":
+		stopArgs, err := desktopStopArgs(action, payload)
+		if err != nil {
+			return "", err
+		}
+		if action == "stop-tun" {
+			exe = filepath.Join(home, "SGFG-Desktop.exe")
+			args = stopArgs
+		} else {
+			args = append(args, stopArgs...)
+		}
 	case action == "start":
 		args = append(args, "start", "--node", node.ID)
 	case action == "start-tun" || action == "recover" || action == "sync-protected":
@@ -116,6 +175,11 @@ func (s *DesktopService) Dispatch(action string, payload string) (string, error)
 	cmd := exec.CommandContext(ctx, exe, args...)
 	cmd.Dir = home
 	hideDesktopChild(cmd)
+	if desktopMayElevate(action) {
+		// Presentation only: the native helper still uses runas and all normal
+		// Guard checks. The foreground application owns all error notifications.
+		cmd.Env = append(cmd.Environ(), "SGFG_DESKTOP_CALLER_UI=1")
+	}
 	if api {
 		cmd.Stdin = strings.NewReader(payload)
 	}
@@ -125,14 +189,12 @@ func (s *DesktopService) Dispatch(action string, payload string) (string, error)
 		if ctx.Err() != nil {
 			return "", errors.New("服务没有及时响应，请稍后查看状态。")
 		}
-		message := strings.TrimSpace(diag.String())
-		if len(message) > 1100 {
-			message = message[:1100]
+		code := -1
+		var exited *exec.ExitError
+		if errors.As(err, &exited) {
+			code = exited.ExitCode()
 		}
-		if message == "" {
-			message = fmt.Sprintf("操作没有完成：%v", err)
-		}
-		return "", errors.New(message)
+		return desktopCommandFailure(action, code, diag.Bytes(), err)
 	}
 	if api || action == "status" {
 		if out.Len() > 2000000 || !json.Valid(out.Bytes()) {
@@ -141,6 +203,17 @@ func (s *DesktopService) Dispatch(action string, payload string) (string, error)
 		return strings.TrimSpace(out.String()), nil
 	}
 	return "{}", nil
+}
+
+// Only the managed desktop build uses the local Desktop node store as its home.
+func desktopStartupURL(args []string, managed bool) string {
+	if managed {
+		return "/?edition=desktop#/manage"
+	}
+	if page := requestedDesktopPage(args); page != "" {
+		return "/#" + page
+	}
+	return "/"
 }
 
 func requestedDesktopPage(args []string) string {

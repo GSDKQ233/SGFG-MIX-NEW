@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -23,6 +24,93 @@ using Microsoft.Win32;
 
 namespace SgfgDesktop
 {
+    internal sealed class ProtectedStopTarget
+    {
+        internal readonly string Session, Generation;
+        internal static string Field(Dictionary<string,object> state,string key)
+        {
+            object value;
+            return state!=null&&state.TryGetValue(key,out value)?value as string:null;
+        }
+        internal static bool Valid(string value)
+        {
+            return value != null && System.Text.RegularExpressions.Regex.IsMatch(value, @"\A[0-9a-f]{32}\z");
+        }
+        internal ProtectedStopTarget(string session, string generation)
+        {
+            if(!Valid(session)||!Valid(generation))throw new ArgumentException("断开目标无效，未发送断开请求。");
+            Session=session; Generation=generation;
+        }
+        internal static ProtectedStopTarget Parse(string[] args,int count)
+        {
+            if(count==1)return null; // Existing explicit stop-tun: capture the current protected generation.
+            if(count!=3)throw new ArgumentException("Use stop-tun [session generation].");
+            return new ProtectedStopTarget(args[1],args[2]);
+        }
+        internal static bool IsLiveGuard(string guard)
+        {
+            return guard=="ACTIVE"||guard=="ARMING"||guard=="STOPPING";
+        }
+        internal static bool IsLivePhase(string phase)
+        {
+            return phase=="starting"||phase=="running"||phase=="switching"||phase=="reloading"||phase=="stopping";
+        }
+        internal static ProtectedStopTarget RequireLive(string guard,Dictionary<string,object> state,ProtectedStopTarget expected)
+        {
+            if(!IsLiveGuard(guard))
+                throw new InvalidOperationException("要断开的 TUN 连接已经不在运行，未发送断开请求。");
+            if(Field(state,"mode")!="tun"||!IsLivePhase(Field(state,"phase")))
+                throw new InvalidOperationException("无法确认当前的 TUN 连接，请刷新状态后再断开。");
+            string sid=Field(state,"session"),gen=Field(state,"generation");
+            if(!Valid(sid)||!Valid(gen))
+                throw new InvalidOperationException("TUN 连接还没准备好，请刷新状态后再断开。");
+            var current=new ProtectedStopTarget(sid,gen);
+            if(expected!=null&&(!String.Equals(current.Session,expected.Session,StringComparison.Ordinal)||
+                !String.Equals(current.Generation,expected.Generation,StringComparison.Ordinal)))
+                throw new InvalidOperationException("TUN 连接已经换了一次，未发送断开请求。请刷新状态后再试。");
+            return current;
+        }
+    }
+    // Pure tray policy: a cached file is not proof of a live connection. The
+    // Stop scope is immutable and survives the worker queue and possible UAC.
+    internal sealed class TraySessionView
+    {
+        internal readonly string Mode, Phase, LocalSession;
+        internal readonly bool Active, Available, Blocked, KnownGuard, Connected, Pending;
+        internal readonly ProtectedStopTarget Protected;
+        internal bool CanStop { get { return Protected!=null||LocalSession!=null; } }
+        internal TraySessionView(string guard,bool active,Dictionary<string,object> state,bool proxyScopeOpen)
+        {
+            Mode=ProtectedStopTarget.Field(state,"mode");
+            Phase=ProtectedStopTarget.Field(state,"phase");
+            Active=active; Available=guard=="IDLE"; Blocked=guard=="LOCKED";
+            bool protectedGuard=ProtectedStopTarget.IsLiveGuard(guard);
+            KnownGuard=Available||Blocked||protectedGuard;
+            string session=ProtectedStopTarget.Field(state,"session");
+            string generation=ProtectedStopTarget.Field(state,"generation");
+            bool livePhase=ProtectedStopTarget.IsLivePhase(Phase);
+            if(active&&ProtectedStopTarget.Valid(session))
+            {
+                if(protectedGuard&&Mode=="tun"&&livePhase&&ProtectedStopTarget.Valid(generation))
+                    Protected=new ProtectedStopTarget(session,generation);
+                else if(Available&&Mode=="proxy"&&proxyScopeOpen&&(livePhase||Phase=="error"))
+                    LocalSession=session;
+            }
+            object authentication;
+            bool authenticated=state!=null&&state.TryGetValue("authenticated",out authentication)&&
+                authentication is bool&&(bool)authentication;
+            Connected=Phase=="running"&&authenticated&&((guard=="ACTIVE"&&Protected!=null)||LocalSession!=null);
+            Pending=guard=="ARMING"||guard=="STOPPING"||
+                (active&&livePhase&&Phase!="running"&&((Available&&Mode=="proxy")||(protectedGuard&&Mode=="tun")));
+        }
+        internal void Stop(Action<ProtectedStopTarget> stopProtected,Action<string> stopLocal)
+        {
+            if(Protected!=null) stopProtected(Protected);
+            else if(LocalSession!=null) stopLocal(LocalSession);
+            else throw new InvalidOperationException("无法确认要停止的会话，请刷新状态后重试。");
+        }
+    }
+
     internal static class Desktop
     {
         [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
@@ -121,11 +209,24 @@ namespace SgfgDesktop
                 return result;
             }
         }
-        internal static int Elevate(string action, string node)
+        internal const int ElevationCancelled = 1223; // Win32 ERROR_CANCELLED, not access denied.
+        const string CallerUiArgument = "--caller-ui";
+        static bool ProtectedAction(string op)
+        {
+            return op == "start-tun" || op == "stop-tun" || op == "recover" || op == "sync-protected";
+        }
+        internal static int Elevate(string action, string node, bool callerUi = true, ProtectedStopTarget stopTarget = null)
         {
             Trusted();
-            if (action != "recover" && action != "stop-tun" && action != "start-tun" && action != "sync-protected")
+            if (!ProtectedAction(action))
                 throw new ArgumentException();
+            if(action=="stop-tun")
+            {
+                // Capture before runas, check again in the elevated instance.
+                // Client IDs can narrow the operation, never authorize it.
+                string observed=Guard();
+                stopTarget=ProtectedStopTarget.RequireLive(observed,State(observed),stopTarget);
+            }
             if (Control.Elevated())
             {
                 if (action == "sync-protected")
@@ -148,19 +249,31 @@ namespace SgfgDesktop
                 else if (action == "start-tun")
                     Python("start", "--tun", "--node", Node(node));
                 else
-                    Python("stop");
+                    Python("stop", "--tun", "--stop-identity", stopTarget.Session, stopTarget.Generation);
                 return 0;
             }
             if (action == "start-tun" && Link.ClashOwnsRoute())
                 throw new InvalidOperationException("Clash TUN owns a default route.");
-            var info = new ProcessStartInfo(Exe, action + (action == "start-tun" ? " " + Node(node) : String.Empty))
+            // ShellExecute cannot redirect stderr across elevation. Only an allowlisted
+            // operation, a validated node or two fixed hex IDs, and a presentation flag.
+            string targetArgs=action=="start-tun"?" "+Node(node):
+                action=="stop-tun"?" "+stopTarget.Session+" "+stopTarget.Generation:String.Empty;
+            var info = new ProcessStartInfo(Exe, action + targetArgs + (callerUi ? " " + CallerUiArgument : String.Empty))
             {
                 UseShellExecute = true,
                 Verb = "runas",
                 WorkingDirectory = Home,
                 WindowStyle = ProcessWindowStyle.Hidden
             };
-            using (var p = Process.Start(info))
+            Process child;
+            try { child = Process.Start(info); }
+            catch (Win32Exception e)
+            {
+                // A dismissed consent prompt is a completed interaction, not a second modal.
+                if (e.NativeErrorCode == ElevationCancelled) return ElevationCancelled;
+                throw;
+            }
+            using (var p = child)
             {
                 p.WaitForExit();
                 return p.ExitCode;
@@ -175,7 +288,8 @@ namespace SgfgDesktop
                 var file = new FileInfo(f);
                 if (!file.Exists || file.Length > 65536)
                     return new Dictionary<string, object>();
-                return new JavaScriptSerializer { MaxJsonLength = 65536 }.Deserialize<Dictionary<string, object>>(File.ReadAllText(f, Encoding.UTF8));
+                return new JavaScriptSerializer { MaxJsonLength = 65536 }.Deserialize<Dictionary<string, object>>(File.ReadAllText(f, Encoding.UTF8))
+                    ?? new Dictionary<string,object>();
             }
             catch (Exception) { return new Dictionary<string, object>(); }
         }
@@ -198,6 +312,18 @@ namespace SgfgDesktop
             }
             catch (WaitHandleCannotBeOpenedException) { return false; }
             catch (UnauthorizedAccessException) { return true; }
+        }
+        internal static bool UserProxySession(string session)
+        {
+            if(!ProtectedStopTarget.Valid(session)) return false;
+            try
+            {
+                using(var e=EventWaitHandle.OpenExisting(SessionEventName()+"-ProxyStop-"+session,
+                    System.Security.AccessControl.EventWaitHandleRights.Synchronize))
+                    return true;
+            }
+            catch(WaitHandleCannotBeOpenedException) { return false; }
+            catch(UnauthorizedAccessException) { return false; }
         }
         internal static string S(Dictionary<string, object> state, string key)
         {
@@ -232,6 +358,10 @@ namespace SgfgDesktop
         internal static int RunDesktop(string[] args)
         {
             string op = args.Length == 0 ? (String.Equals(Process.GetCurrentProcess().MainModule.FileName,Exe,StringComparison.OrdinalIgnoreCase) ? "gui" : "install") : args[0];
+            // The environment marker also reaches the helper via sgfg.py stop. The
+            // fixed argument carries the same display preference across runas.
+            bool uiArg = args.Length > 1 && args[args.Length - 1] == CallerUiArgument;
+            bool callerUi = uiArg || Environment.GetEnvironmentVariable("SGFG_DESKTOP_CALLER_UI") == "1";
             try
             {
                 if(op=="kernel-plan-and-canary"){Trusted();return Diagnostics.Run(false, args.Length == 2 ? args[1] : null);}
@@ -255,8 +385,11 @@ namespace SgfgDesktop
                     Trusted();
                     return Diagnostics.Lease(Int32.Parse(args[1]), Int32.Parse(args[2]));
                 }
-                if (op == "recover" || op == "start-tun" || op == "stop-tun" || op == "sync-protected")
-                    return Elevate(op, args.Length >= 2 ? Node(args[1]) : "B");
+                int actionArgs=args.Length-(uiArg?1:0);
+                if(op=="stop-tun")
+                    return Elevate(op,null,callerUi,ProtectedStopTarget.Parse(args,actionArgs));
+                if (ProtectedAction(op))
+                    return Elevate(op, actionArgs >= 2 ? Node(args[1]) : "B", callerUi);
                 if (op == "setup-user" && args.Length == 3)
                 {
                     Trusted();
@@ -328,8 +461,17 @@ namespace SgfgDesktop
             {
                 try
                 {
-                    Console.Error.WriteLine(e.Message);
-                    if (op == "start-tun" || op == "recover" || op == "stop-tun" || op == "sync-protected")
+                    // WinExe does not always have a console. Write the redirected
+                    // stderr handle directly, independent of the current OEM code page.
+                    byte[] bytes = Encoding.UTF8.GetBytes(e.Message + Environment.NewLine);
+                    var stderr = Console.OpenStandardError();
+                    stderr.Write(bytes, 0, bytes.Length);
+                    stderr.Flush();
+                }
+                catch { }
+                try
+                {
+                    if (ProtectedAction(op) && !callerUi)
                         MessageBox.Show(e.Message, "SGFG", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
                 catch { }
@@ -359,6 +501,7 @@ namespace SgfgDesktop
         readonly Dictionary<ToolStripMenuItem, Glyph> glyphs = new Dictionary<ToolStripMenuItem, Glyph>();
         readonly List<Bitmap> art = new List<Bitmap>();
         Snapshot last;
+        int statusVersion;
         bool polling, pollAgain;
         int artSize;
         bool artDark;
@@ -418,14 +561,13 @@ namespace SgfgDesktop
             }, Glyph.Shield);
             stop = Item(menu.Items, "断开连接", delegate
             {
+                var scope=last==null?null:last.View;
+                if(scope==null||!scope.CanStop) { Refresh(); return; }
                 Run(delegate
                 {
-                    var g = Desktop.Guard();
-                    if (g == "ACTIVE" || g == "ARMING" || g == "STOPPING")
-                        Check(Desktop.Elevate("stop-tun", null));
-                    else
-                        Desktop.Python("stop");
-                }, "连接已停止");
+                    scope.Stop(target=>Check(Desktop.Elevate("stop-tun",null,true,target)),
+                        session=>Desktop.Python("stop","--local-session",session));
+                }, "连接已停止", true);
             }, Glyph.Stop);
             picker = Item(menu.Items, "切换节点", null, Glyph.Nodes);
             picker.DropDown.Renderer = renderer;
@@ -622,6 +764,8 @@ namespace SgfgDesktop
         }
         static void Check(int rc)
         {
+            if (rc == Desktop.ElevationCancelled)
+                throw new OperationCanceledException("已取消 Windows 授权，本次操作未执行。");
             if (rc != 0)
                 throw new InvalidOperationException("操作没有完成，请在「查看状态」里确认后再试。");
         }
@@ -745,6 +889,7 @@ namespace SgfgDesktop
         {
             internal string Guard, AutoConnect, NextNode, KnownNodes;
             internal Dictionary<string, object> State;
+            internal TraySessionView View;
             internal bool Active, AtLogon;
             internal static Snapshot Read()
             {
@@ -752,6 +897,9 @@ namespace SgfgDesktop
                 x.Guard = Desktop.Guard();
                 x.State = Desktop.State(x.Guard);
                 x.Active = Desktop.UserSession();
+                bool scopedProxy=x.Active&&x.Guard=="IDLE"&&Desktop.S(x.State,"mode")=="proxy"&&
+                    Desktop.UserProxySession(Desktop.S(x.State,"session"));
+                x.View=new TraySessionView(x.Guard,x.Active,x.State,scopedProxy);
                 x.AtLogon = Desktop.AtLogon();
                 x.AutoConnect = Desktop.Value("AutoConnect", "1");
                 x.NextNode = Desktop.Value("NextNode", "B");
@@ -765,10 +913,19 @@ namespace SgfgDesktop
                 Apply(last);
             Poll();
         }
+        void ClearStatus(string message,string style)
+        {
+            last=null;
+            headline.Text=message;
+            icon.Text="SGFG · "+message;
+            Show(style);
+            local.Enabled=tun.Enabled=stop.Enabled=recover.Enabled=picker.Enabled=false;
+        }
         void Poll()
         {
             if (polling) { pollAgain = true; return; }
             polling = true;
+            int version=statusVersion;
             Task.Factory.StartNew(delegate
             {
                 Snapshot snap = null;
@@ -779,10 +936,10 @@ namespace SgfgDesktop
                     events.BeginInvoke((Action)delegate
                     {
                         polling = false;
-                        if (snap != null)
+                        if(version==statusVersion)
                         {
-                            last = snap;
-                            Apply(snap);
+                            if(snap==null) ClearStatus("暂时无法确认连接状态","idle");
+                            else { last=snap; Apply(snap); }
                         }
                         if (pollAgain) { pollAgain = false; Poll(); }
                     });
@@ -794,40 +951,45 @@ namespace SgfgDesktop
         {
             string guard = snap.Guard;
             var state = snap.State;
-            bool active = snap.Active;
-            bool blocked = guard == "LOCKED";
-            bool available = guard == "IDLE";
-            string phase = Desktop.S(state, "phase");
-            var text = blocked ? "网络已隔离 · 右键选择「恢复网络」" : busy ? "正在处理…" : active ? (phase == "running" ? (Desktop.S(state, "mode") == "tun" ? "受保护 TUN" : "本机代理") + " · 节点 " + Desktop.S(state, "node") : "正在连接…") :
-                        (available ? "未连接 · 守护服务就绪" : GuardText(guard));
-            if (!blocked && phase == "switching")
-                text = "正在切换至节点 " + Desktop.S(state, "switch_target");
+            var view=snap.View;
+            string text;
+            if(view.Blocked) text="网络已隔离 · 右键选择「恢复网络」";
+            else if(!view.KnownGuard) text=GuardText(guard);
+            else if(busy) text="正在处理…";
+            else if(view.Connected)
+                text=(view.Mode=="tun"?"受保护 TUN":"本机代理")+" · 节点 "+Desktop.S(state,"node");
+            else if(view.Pending)
+                text=view.Phase=="switching"?"正在切换至节点 "+Desktop.S(state,"switch_target"):
+                    view.Phase=="reloading"?"正在重载规则":
+                    guard=="ARMING"||guard=="STOPPING"?GuardText(guard):PhaseText(view.Phase);
+            else if(!view.Active&&view.Available) text="未连接 · 守护服务就绪";
+            else if(guard=="ACTIVE") text="TUN 保护中 · 连接来源未确认";
+            else text="未确认当前连接 · 请查看状态";
             headline.Text = text;
-            var tip = "SGFG · " + text;
-            if (active && !blocked && phase == "running" && !busy)
-                tip = "SGFG · " + text + Detail(state);
-            icon.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
-            Show(blocked ? "locked" : busy || phase == "switching" || (active && phase != "running") ? "pending" : active ? "on" : "idle");
-            local.Enabled = !busy && !active && available;
-            tun.Enabled = local.Enabled;
-            stop.Enabled = !busy && active;
-            recover.Enabled = !busy && (blocked || guard == "OFFLINE" || guard == "UNAVAILABLE");
+            var tip="SGFG · "+text+(view.Connected&&!busy?Detail(state):String.Empty);
+            icon.Text=tip.Length>63?tip.Substring(0,63):tip;
+            Show(view.Blocked?"locked":!view.KnownGuard?"idle":busy||view.Pending?"pending":view.Connected?"on":"idle");
+            local.Enabled=!busy&&!view.Active&&view.Available;
+            tun.Enabled=local.Enabled;
+            stop.Enabled=!busy&&view.CanStop;
+            recover.Enabled=!busy&&(view.Blocked||!view.KnownGuard);
             autoLogin.Checked = snap.AtLogon;
             autoConnect.Checked = snap.AutoConnect == "1";
             string preference = snap.NextNode;
             selected = nodes.ContainsKey(preference) ? preference : nodes.Keys.FirstOrDefault() ?? "B";
-            string current = active ? Desktop.S(state, "node") : selected;
-            if(active && phase=="running" && !String.IsNullOrEmpty(current) && Desktop.Value("LastNode","")!=current)
+            string current=view.Connected?Desktop.S(state,"node"):selected;
+            if(view.Connected&&!String.IsNullOrEmpty(current)&&Desktop.Value("LastNode","")!=current)
                 Desktop.Save("LastNode",current);
             var known=snap.KnownNodes.Split(',');
             if(!nodes.Keys.SequenceEqual(known)) {
                 try {SetNodes(known);}catch(ArgumentException) { }
             }
             picker.Text = String.IsNullOrEmpty(current) ? "切换节点" : "切换节点（当前 " + current + "）";
-            foreach (var kv in nodes)
+            picker.Enabled=!busy&&(view.Connected||!view.Active&&view.Available);
+            foreach(var kv in nodes)
             {
-                kv.Value.Checked = kv.Key == current;
-                kv.Value.Enabled = !busy && (!active || phase == "running");
+                kv.Value.Checked=kv.Key==current;
+                kv.Value.Enabled=picker.Enabled;
             }
         }
         void Tick()
@@ -885,7 +1047,7 @@ namespace SgfgDesktop
             }
             catch { return -1; }
         }
-        void Run(Action action, string success)
+        void Run(Action action, string success, bool resample=false)
         {
             if (busy)
                 return;
@@ -894,20 +1056,27 @@ namespace SgfgDesktop
             Task.Factory.StartNew(delegate
             {
                 string error = null;
+                bool cancelled = false;
                 try
                 {
                     action();
                 }
+                catch (OperationCanceledException ex) { error = ex.Message; cancelled = true; }
                 catch (Exception ex) { error = ex.Message; }
                 try
                 {
                     events.BeginInvoke((Action)delegate
                     {
                         busy = false;
+                        if(resample)
+                        {
+                            ++statusVersion; // Ignore a poll started before this Stop finished.
+                            ClearStatus("正在重新确认连接状态…","pending");
+                        }
                         Refresh();
                         var msg = error ?? success;
                         if (!String.IsNullOrEmpty(msg))
-                            icon.ShowBalloonTip(3500, error == null ? "SGFG" : "SGFG · 操作没有完成", msg.Length > 230 ? msg.Substring(0, 230) : msg, error == null ? ToolTipIcon.Info : ToolTipIcon.Warning);
+                            icon.ShowBalloonTip(3500, error == null || cancelled ? "SGFG" : "SGFG · 操作没有完成", msg.Length > 230 ? msg.Substring(0, 230) : msg, error == null || cancelled ? ToolTipIcon.Info : ToolTipIcon.Warning);
                     });
                 }
                 catch (InvalidOperationException) { }

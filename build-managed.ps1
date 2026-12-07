@@ -23,7 +23,7 @@ try {
     $env:GOARCH='amd64'
     go -C build/desktopres run .
     if($LASTEXITCODE){throw 'Failed to generate Windows resources'}
-    go build -trimpath -buildvcs=false -tags 'production,sgfg_tun_lab' -ldflags '-s -w -H windowsgui' -o $Output .
+    go build -trimpath -buildvcs=false -tags 'production,sgfg_tun_lab,sgfg_managed_desktop' -ldflags '-s -w -H windowsgui' -o $Output .
     if($LASTEXITCODE){throw 'Wails build failed'}
     Get-FileHash -LiteralPath $Output -Algorithm SHA256
 } finally {Pop-Location}

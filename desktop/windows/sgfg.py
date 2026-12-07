@@ -5,6 +5,7 @@ import collections
 import ctypes
 from ctypes import wintypes as wt
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -105,8 +106,102 @@ $capture=@(Get-NetRoute | Where-Object { $_.InterfaceIndex -in $vpn.ifIndex -and
 def read_node(label):
     nodes, _ = mg.nodes(sys.modules[__name__])
     selected = label or nodes["default"]
+    if not selected:
+        raise ValueError("请先添加并选择桌面节点。")
     mg.node_id(selected)
+    if selected not in nodes["nodes"]:
+        raise ValueError("所选桌面节点不存在。")
     return selected, nodes["nodes"][selected]
+
+
+def required_tag(items, tag):
+    """Return a reserved profile role, never an array position or an ambiguous match."""
+    matches = ([item for item in items if isinstance(item, dict) and item.get("tag") == tag]
+               if isinstance(items, list) else [])
+    if len(matches) != 1:
+        raise ValueError(f"配置中必须有且只有一个 {tag} 标签。")
+    return matches[0]
+
+
+def _tun_tags(items):
+    if not isinstance(items, list):
+        raise ValueError("受保护 TUN 需要具名的 DNS 服务器和出口。")
+    tags = {}
+    for item in items:
+        tag = item.get("tag") if isinstance(item, dict) else None
+        if not isinstance(tag, str) or not tag or tag in tags:
+            raise ValueError("受保护 TUN 的 DNS 或出口标签缺失或重复。")
+        tags[tag] = item
+    return tags
+
+
+def _other_tag(value, allowed):
+    return value not in (None, "") and (not isinstance(value, str) or value not in allowed)
+
+
+def _tun_resolver(options, key, target, protected):
+    # sing-box accepts a tag or an object. Keep e.g. the address family and cache options.
+    old = options.get(key)
+    tag = old.get("server") if isinstance(old, dict) else old
+    if _other_tag(tag, protected | {"bootstrap"}):
+        raise ValueError("受保护 TUN 的域名解析器不受支持；请检查 sing-box.json。")
+    if target != "bootstrap" and tag in protected:
+        return  # Keep an explicitly selected, independently protected resolver.
+    if isinstance(old, dict):
+        old["server"] = target
+    else:
+        options[key] = target
+
+
+def _protect_tun_dns(config, network):
+    """Separate user lookups from the physical lookup needed to bring OMHY up."""
+    dns, route = config["dns"], config["route"]
+    servers, out = _tun_tags(dns.get("servers")), _tun_tags(config.get("outbounds"))
+    bridge, wire, bootstrap = out.get("omhy", {}), out.get("node-physical", {}), servers.get("bootstrap", {})
+    if (bridge.get("type") != "socks" or bridge.get("server") != "127.0.0.1" or
+            bridge.get("server_port") != BACK or bridge.get("version", "5") not in ("", "5") or bridge.get("detour")):
+        raise ValueError("受保护 TUN 的 omhy 必须连接到本机的 SOCKS5 桥。")
+    if (wire.get("type") != "direct" or wire.get("detour") or bootstrap.get("type") != "udp"
+            or bootstrap.get("detour") or bootstrap.get("domain_resolver") not in (None, "")):
+        raise ValueError("受保护 TUN 缺少独立的 node-physical / bootstrap 节点引导通道。")
+    if not isinstance(network.get("name"), str) or not network["name"].strip():
+        raise ValueError("受保护 TUN 需要可绑定的物理网络接口。")
+    try:
+        ipaddress.IPv4Address(str(network.get("dns")))
+    except ValueError:
+        raise ValueError("受保护 TUN 需要物理接口的 IPv4 DNS 地址。") from None
+
+    # In 1.14.7, DoH with a SOCKS5 detour and no domain_resolver sends even a DoH
+    # hostname to the remote peer. An explicit local lookup could recurse or go clear.
+    protected = {tag for tag, server in servers.items()
+                 if server.get("type") == "https" and server.get("detour") == "omhy"
+                 and isinstance(server.get("server"), str) and server["server"].strip()
+                 and server.get("domain_resolver") in (None, "") and isinstance(server.get("tls", {}), dict)
+                 and not server.get("tls", {}).get("insecure")}
+    final = dns.get("final")
+    if not isinstance(final, str) or final not in protected:
+        raise ValueError("受保护 TUN 的 dns.final 必须选择经 omhy 的可信 HTTPS DNS，不能使用物理 DNS 或循环解析。")
+    ordinary = {tag for tag, item in out.items() if item.get("type") == "direct" and tag != "node-physical"}
+    ordinary.add("omhy")
+    if not isinstance(route.get("final"), str) or route["final"] not in ordinary:
+        raise ValueError("受保护 TUN 的默认出口不能使用节点引导通道或未知出口。")
+    # Validate the editable rules *before* adding our sole node-wire -> node-physical rule.
+    for rule in route["rules"]:
+        if (not isinstance(rule, dict) or rule.get("action") == "bypass" or _other_tag(rule.get("outbound"), ordinary)
+                or (rule.get("action") == "resolve" and _other_tag(rule.get("server"), protected))):
+            raise ValueError("受保护 TUN 的分流规则不能绕过受保护 DNS 或使用节点引导出口。")
+    dns_rules = dns.get("rules", [])
+    if not isinstance(dns_rules, list) or any(
+            not isinstance(rule, dict) or _other_tag(rule.get("server"), protected) for rule in dns_rules):
+        raise ValueError("受保护 TUN 的 DNS 规则不能将用户查询发往物理或未受保护的解析器。")
+
+    # dns.final alone does NOT govern a direct outbound's explicit domain_resolver.
+    _tun_resolver(route, "default_domain_resolver", final, protected)
+    for tag in ordinary - {"omhy"}:
+        # An unspecified resolver inherits the full route-level options, not just its tag.
+        if out[tag].get("domain_resolver") not in (None, ""):
+            _tun_resolver(out[tag], "domain_resolver", final, protected)
+    _tun_resolver(wire, "domain_resolver", "bootstrap", protected)
 
 
 def make_configs(node, network, tun, bridge_key, metadata=None):
@@ -116,23 +211,25 @@ def make_configs(node, network, tun, bridge_key, metadata=None):
     config["log"].update(level="debug", disabled=False)
     if metadata is not None:
         metadata["policyVersion"] = version
-    bridge = next(x for x in config["outbounds"] if x["tag"] == "omhy")
+    config["inbounds"].append({"type": "direct", "tag": "node-wire", "network": "udp",
+                               "listen": "127.0.0.1", "listen_port": WIRE})
+    if tun:
+        overlay = json.loads((ROOT / "tun.json").read_text(encoding="utf-8-sig"))
+        config["inbounds"].append(overlay["inbound"])
+        config["route"]["rules"][:0] = overlay["rules"]
+        _protect_tun_dns(config, network)
+    bridge = required_tag(config.get("outbounds"), "omhy")
     bridge.update(username="sgfg", password=bridge_key)
     for item in config["outbounds"]:
         if item["type"] == "direct":
             item["bind_interface"] = network["name"]
-    bootstrap = next(x for x in config["dns"]["servers"] if x["tag"] == "bootstrap")
+    dns = config.get("dns")
+    bootstrap = required_tag(dns.get("servers") if isinstance(dns, dict) else None, "bootstrap")
     bootstrap.update(server=network["dns"], bind_interface=network["name"])
-    config["inbounds"].append({"type": "direct", "tag": "node-wire", "network": "udp",
-                               "listen": "127.0.0.1", "listen_port": WIRE})
     config["route"]["rules"].insert(0, {
         "inbound": ["node-wire"], "action": "route", "outbound": "node-physical",
         "override_address": node["server"], "override_port": node["port"], "udp_connect": True,
     })
-    if tun:
-        overlay = json.loads((ROOT / "tun.json").read_text(encoding="utf-8-sig"))
-        config["inbounds"].append(overlay["inbound"])
-        config["route"]["rules"][1:1] = overlay["rules"]
     transport = {
         "server": f"127.0.0.1:{WIRE}", "auth": node["auth"], "lazy": False,
         "tls": {"sni": node["sni"], "insecure": False},
@@ -248,11 +345,326 @@ def save_state(state):
         write_state(STATE, state)
 
 
-def active_event(write=True):
-    handle = K.OpenEventW(0x00100002 if write else 0x00100000, False, EVENT)
+def active_event(write=True, name=EVENT):
+    handle = K.OpenEventW(0x00100002 if write else 0x00100000, False, name)
     if not handle and ctypes.get_last_error() == 5:
         raise RuntimeError("The active SGFG session requires the same Windows privilege level.")
     return handle
+
+
+class StopEventSecurity(ctypes.Structure):
+    _fields_ = [("length", wt.DWORD), ("descriptor", wt.LPVOID), ("inherit", wt.BOOL)]
+
+
+def stop_event_name(session, generation=None):
+    if session_id(session) is None or (generation is not None and session_id(generation) is None):
+        raise ValueError("断开目标无效，未发送断开请求。")
+    if generation is None:
+        return EVENT + "-ProxyStop-" + session
+    return EVENT + "-ProtectedStop-" + session + "-" + generation
+
+
+def create_stop_event(session, generation=None):
+    # Split-token medium instances do not have enabled Administrators SID.
+    # Protected Stop objects must not be writable by a medium account merely
+    # because it can read the session and generation in status.
+    name = stop_event_name(session, generation)
+    descriptor = wt.LPVOID()
+    if generation is not None:
+        convert = guard.api(guard.A, "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+                            wt.BOOL, wt.LPCWSTR, wt.DWORD, ctypes.POINTER(wt.LPVOID), ctypes.POINTER(wt.DWORD))
+        if not convert("O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)", 1, ctypes.byref(descriptor), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        attrs = StopEventSecurity(ctypes.sizeof(StopEventSecurity), descriptor, False)
+        ctypes.set_last_error(0)
+        handle = K.CreateEventW(ctypes.byref(attrs) if descriptor else None, True, False, name)
+        error = ctypes.get_last_error()
+    finally:
+        if descriptor:
+            K.LocalFree(descriptor)
+    if not handle:
+        raise ctypes.WinError(error)
+    if error == 183:  # Never accept a pre-existing, potentially foreign object.
+        K.CloseHandle(handle)
+        raise RuntimeError("断开信号已被占用，未发送断开请求。")
+    return handle
+
+
+def stop_requested(liveness, scoped, tun, timeout):
+    if tun:
+        outcome = win.WaitForSingleObject(scoped, timeout)
+        if outcome == 0:
+            return True
+    else:
+        # Setup's existing, verified proxy-only quiescence may signal the
+        # generic event; explicit UI proxy Stop uses only its scoped event.
+        outcome = win.WaitForMultipleObjects((liveness, scoped), False, timeout)
+        if outcome in (0, 1):
+            return True
+    if outcome != 258:  # WAIT_TIMEOUT
+        raise RuntimeError("无法监听断开信号。")
+    return False
+
+
+GUARD_TEXT = {"ACTIVE": "TUN 保护中", "ARMING": "启用保护中", "STOPPING": "正在断开", "LOCKED": "网络已隔离",
+              "OFFLINE": "未运行", "UNAVAILABLE": "不可用"}
+TUN_STOP_GUARDS = frozenset(("ARMING", "ACTIVE", "STOPPING"))
+PROTECTED_GUARDS = TUN_STOP_GUARDS | {"LOCKED"}
+LIVE_PHASES = frozenset(("starting", "running", "switching", "reloading", "stopping"))
+
+
+def session_id(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) else None
+
+
+def stop_identity(snapshot):
+    """Bind a protected completion to the supervisor session current at the click."""
+    if snapshot.get("mode") != "tun":
+        return None
+    session = session_id(snapshot.get("session"))
+    generation = snapshot.get("generation")
+    if session is None or generation is not None and session_id(generation) is None:
+        return None
+    return session, generation
+
+
+def protected_stop_receipt(machine):
+    """Supply a completed receipt only from the permission-protected machine file."""
+    identity = stop_identity(machine)
+    if (identity is None or identity[1] is None or machine.get("phase") != "stopped" or
+            machine.get("authenticated") is not False or machine.get("guard") != "IDLE" or
+            machine.get("stopStage") != "complete"):
+        return None
+    return {"session": identity[0], "generation": identity[1]}
+
+
+def stop_verdict(observed, installed, was_active, protected, expected, receipt):
+    if observed == "LOCKED":
+        return 2, "网络仍处于隔离状态。等连接进程和虚拟网卡都停止后，请手动点「恢复网络」。"
+    if observed != "IDLE" and (installed or observed != "OFFLINE"):
+        return 1, "未能确认已断开，守护服务状态：" + GUARD_TEXT.get(observed, observed) + "。请先查看状态，再决定重试或恢复网络。"
+    if was_active and protected:
+        completed = protected_stop_receipt(receipt)
+        if (expected is None or completed is None or completed["session"] != expected[0] or
+                (expected[1] is not None and completed["generation"] != expected[1])):
+            return 1, "守护服务已就绪，但未能确认这次 TUN 连接已正常关闭。"
+    return 0, "本机连接已断开。" if was_active else "当前没有本机连接。"
+
+
+def normalized_guard(observed):
+    if observed not in PROTECTED_GUARDS and observed not in ("IDLE", "OFFLINE", "UNAVAILABLE"):
+        return "UNAVAILABLE"
+    return observed
+
+
+def stop_guard_status():
+    # Read-only retry for a busy channel. Never retry a state-changing Guard operation.
+    observed = normalized_guard(guard.status())
+    if observed == "UNAVAILABLE":
+        time.sleep(0.15)
+        observed = normalized_guard(guard.status())
+    return observed
+
+
+def safely_read_state(tun=False):
+    try:
+        value = read_state(tun=tun)
+        return value if isinstance(value, dict) else {}
+    except OSError:
+        return {}
+
+
+def known_local_proxy(snapshot):
+    return (snapshot.get("mode") == "proxy" and snapshot.get("phase") in LIVE_PHASES | {"error"} and
+            session_id(snapshot.get("session")) is not None)
+
+
+def current_protected_target(observed, expected=None):
+    if ROOT != guard.INSTALLED or observed not in TUN_STOP_GUARDS:
+        raise RuntimeError("要断开的 TUN 连接已经不在运行，未发送断开请求。")
+    machine = safely_read_state(tun=True)
+    current = stop_identity(machine)
+    if current is None or current[1] is None or machine.get("phase") not in LIVE_PHASES:
+        raise RuntimeError("TUN 连接还没准备好，请刷新状态后再断开。")
+    if expected is not None and current != expected:
+        raise RuntimeError("TUN 连接已经换了一次，未发送断开请求。请刷新状态后再试。")
+    return current
+
+
+def wait_for_stop_event_close():
+    until = time.monotonic() + 45
+    while time.monotonic() < until:
+        handle = active_event(write=False)
+        if not handle:
+            return
+        K.CloseHandle(handle)
+        time.sleep(0.15)
+    raise RuntimeError("连接进程还没有退出，请稍后查看状态。")
+
+
+def report_stop(installed, was_active, protected=False, expected=None):
+    observed = stop_guard_status()
+    receipt = safely_read_state(tun=True) if protected else {}
+    code, message = stop_verdict(observed, installed, was_active, protected, expected, receipt)
+    print(message, file=sys.stderr if code else sys.stdout)
+    return code
+
+
+def signal_stop(handle):
+    if not K.SetEvent(handle):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def stop_protected(expected):
+    if ROOT != guard.INSTALLED or not ctypes.windll.shell32.IsUserAnAdmin():
+        raise RuntimeError("断开 TUN 需要已安装的 SGFG 桌面版并取得管理员授权。")
+    if not expected or len(expected) != 2 or not all(session_id(x) is not None for x in expected):
+        raise ValueError("断开目标无效，未发送断开请求。")
+    event = active_event(write=False)
+    if not event:
+        raise RuntimeError("找不到要断开的 TUN 连接，未发送断开请求。")
+    target = None
+    try:
+        current_protected_target(normalized_guard(guard.status()), expected)
+        target = active_event(write=True, name=stop_event_name(*expected))
+        if not target:
+            raise RuntimeError("TUN 连接的断开信号已经失效，请刷新状态后再试。")
+        # The open scoped handle can only refer to that exact account and
+        # generation, even if the latest machine state changes after this check.
+        signal_stop(target)
+    finally:
+        if target:
+            K.CloseHandle(target)
+        K.CloseHandle(event)
+    wait_for_stop_event_close()
+    return report_stop(True, True, True, expected)
+
+
+def stop_local(before, expected_local=None):
+    installed = ROOT == guard.INSTALLED
+    event = active_event(write=False)
+    was_active = bool(event)
+    if not event:
+        if expected_local is not None:
+            raise RuntimeError("要断开的本机代理已经不在运行，未发送断开请求。")
+        return report_stop(installed, was_active)
+    target = None
+    try:
+        observed = normalized_guard(guard.status()) if installed else normalized_guard(before)
+        local = safely_read_state()
+        local_now = known_local_proxy(local)
+        if installed:
+            if before in TUN_STOP_GUARDS or observed in TUN_STOP_GUARDS:
+                raise RuntimeError("当前连接已切换为 TUN，请用 TUN 的断开按钮。")
+            if not local_now or (expected_local is not None and observed != "IDLE"):
+                raise RuntimeError("无法确认当前的本机代理，未发送断开请求。")
+        if expected_local is not None and (not local_now or local.get("session") != expected_local):
+            raise RuntimeError("本机代理已经换了一次，未发送断开请求。请刷新状态后再试。")
+        if local_now:
+            target = active_event(write=True, name=stop_event_name(local["session"]))
+        elif not installed and expected_local is None:
+            # Callers of the legacy standalone proxy can still use the generic
+            # event. Standalone mode cannot create protected TUN.
+            target = active_event(write=True)
+        if not target:
+            raise RuntimeError("本机代理的断开信号已经失效，请刷新状态后再试。")
+        signal_stop(target)
+    finally:
+        if target:
+            K.CloseHandle(target)
+        K.CloseHandle(event)
+    wait_for_stop_event_close()
+    return report_stop(installed, was_active)
+
+
+def proxy_event_alive(snapshot):
+    if not known_local_proxy(snapshot):
+        return False
+    try:
+        handle = active_event(write=False, name=stop_event_name(snapshot["session"]))
+    except (OSError, RuntimeError):
+        return False
+    if not handle:
+        return False
+    K.CloseHandle(handle)
+    return True
+
+
+def session_status_snapshot(active, observed):
+    # Do not let the per-user compatibility mirror write a machine receipt.
+    # An independently observed IDLE Guard is required even for a secured file.
+    observed = normalized_guard(observed)
+    snapshot = safely_read_state()
+    receipt = None
+    if ROOT == guard.INSTALLED and observed in PROTECTED_GUARDS | {"IDLE", "UNAVAILABLE"}:
+        machine = safely_read_state(tun=True)
+        if observed == "IDLE":
+            receipt = protected_stop_receipt(machine)
+        elif machine.get("mode") == "tun" and (not active or snapshot.get("mode") != "proxy" or observed in PROTECTED_GUARDS):
+            snapshot = machine
+    snapshot = dict(snapshot)
+    snapshot.pop("lastProtectedStop", None)
+    if receipt is not None:
+        snapshot["lastProtectedStop"] = receipt
+    if not active and snapshot.get("mode") == "proxy" and snapshot.get("phase") in LIVE_PHASES:
+        snapshot["phase"] = "stopped"
+    mode = snapshot.get("mode")
+    installed = ROOT == guard.INSTALLED
+    proxy_active = (active and mode == "proxy" and
+                    (observed == "IDLE" or not installed and observed == "OFFLINE") and
+                    proxy_event_alive(snapshot))
+    epoch = stop_identity(snapshot)
+    compatible = (epoch is not None and epoch[1] is not None and observed == "ACTIVE") or proxy_active
+    snapshot["authenticated"] = (active and compatible and snapshot.get("phase") == "running" and
+                                 snapshot.get("authenticated") is True)
+    # Generic liveness still inhibits starting a second instance. The local
+    # mirror cannot assert that its exact ProxyStop object actually exists.
+    return {**snapshot, "active": active, "guard": observed, "localProxyActive": proxy_active}
+
+
+def mark_stopping(state, stage):
+    state.update(phase="stopping", authenticated=False, stopStage=stage)
+    # A status-file sharing failure must not veto HOLD or delay child retirement.
+    try:
+        save_state(state)
+    except OSError:
+        pass
+
+
+def finish_normal_stop(state, children, channel):
+    mark_stopping(state, "retire")
+    for child in reversed(children):
+        stop_child(child)
+    if state.get("mode") == "tun" and channel is None:
+        mark_stopping(state, "release")
+        raise RuntimeError("守护服务里没有可释放的 TUN 保护，请查看状态。")
+    if channel:
+        mark_stopping(state, "release")
+        if channel.request("RELEASE") != "IDLE":
+            raise RuntimeError("已请求解除保护，但守护服务没有回到就绪状态。请查看状态。")
+        state["guard"] = "IDLE"  # Authenticated acknowledgement on the original lease.
+    state.update(phase="stopped", authenticated=False, stopStage="complete")
+
+
+def record_supervisor_error(state, error, pending_id=None):
+    message = str(error)
+    stage = state.get("stopStage")
+    if stage in ("hold", "retire", "release", "complete"):
+        # Use allowlisted stages and errors, not child arguments or configuration.
+        if message == "SGFG Guard response timed out.":
+            code = "guard-response-timeout"
+        elif message in ("SGFG Guard connection closed.", "SGFG Guard connection lost."):
+            code = "guard-connection-lost"
+        elif stage == "retire":
+            code = "child-retirement-failed"
+        else:
+            code = "guard-not-confirmed"
+        state["stopCode"] = code
+        message = "SGFG stop incomplete (%s/%s). Check Guard; recover explicitly only if LOCKED." % (stage, code)
+    state.update(phase="error", authenticated=False, error=message)
+    if pending_id:
+        state["switch_result"] = {"id": pending_id, "ok": False, "error": message}
 
 
 SWITCH_KEY = r"Software\SGFGDesktop"
@@ -371,15 +783,14 @@ def supervise(label, tun):
         K.CloseHandle(event)
         return
     children, errors = [], collections.deque(maxlen=5)
-    job, channel = None, None
+    job, channel, scoped_event = None, None, None
     armed_index = None
     normal_stop = False
     counts, ready = collections.Counter(), threading.Event()
     state = {"phase": "starting", "mode": "tun" if tun else "proxy", "supervisor": os.getpid(),
-             "session": uuid.uuid4().hex}
+             "session": uuid.uuid4().hex, "authenticated": False}
     pending_id, handled_id = None, None
     profile = mg.profile(sys.modules[__name__], tun)
-    trace = mg.Connections()
     next_update, update_thread = time.monotonic() + 30, None
 
     def update_geo():
@@ -400,6 +811,8 @@ def supervise(label, tun):
     try:
         if tun and ROOT != guard.INSTALLED:
             raise RuntimeError("Install SGFG Desktop, then start its protected TUN entry.")
+        if not tun:
+            scoped_event = create_stop_event(state["session"])
         save_state(state)
         job = child_job()
         selected, node = read_node(label)
@@ -428,14 +841,24 @@ def supervise(label, tun):
                 raise RuntimeError("OMHY v1.4.0 release hash mismatch.")
             config, transport = make_configs(node, network, tun, uuid.uuid4().hex, state)
             check_config(config)
+            # Each stderr reader retains its own generation's collector; late log
+            # records from a superseded core must never be attributed to the new one.
+            trace = mg.Connections()
             trace.configure(json.loads(config), tun)
             state["generation"] = uuid.uuid4().hex
+            if tun:
+                if scoped_event:
+                    K.CloseHandle(scoped_event)
+                    scoped_event = None
+                scoped_event = create_stop_event(state["session"], state["generation"])
+            state["traceStatus"] = "pending"
             state.pop("policyError", None)
             if tun and channel is None:
                 channel = guard.Channel()
                 if channel.request("ARM " + str(network["index"])) != "ARMING":
                     raise RuntimeError("Could not establish persistent SGFG quarantine.")
                 armed_index = network["index"]
+                mg.cleanup_tun_traces(sys.modules[__name__], state["session"], previous=True)
                 state["guard"] = "ARMING"
                 save_state(state)
             sing = launch([str(SING), "run", "-c", "stdin"], "sing", sp.PIPE)
@@ -472,7 +895,7 @@ def supervise(label, tun):
             next_node = None
             next_guard_ping = 0.0
             next_check, last_trace, next_trace = 0, -1, 0
-            while win.WaitForSingleObject(event, 250) != 0:
+            while not stop_requested(event, scoped_event, tun, 250):
                 if any(p.poll() is not None for p in children):
                     time.sleep(0.1)
                     raise RuntimeError(errors[-1] if errors else "A child process exited.")
@@ -502,19 +925,17 @@ def supervise(label, tun):
                     now = time.monotonic()
                     if now >= next_trace:
                         next_trace = now + 1
-                        seq, rows = trace.snapshot()
-                        if seq != last_trace:
-                            data = mg.encode({"session": state["session"], "generation": state["generation"], "rows": rows})
+                        try:
+                            last_trace = mg.publish_connections(sys.modules[__name__], state, trace, last_trace)
+                            delivery = "published"
+                        except OSError:
+                            delivery = "write-error"  # Retry the same snapshot on the next tick.
+                        if delivery != state.get("traceStatus"):
+                            state["traceStatus"] = delivery
                             try:
-                                if tun:
-                                    with guard.filtered_user_for_status() as medium:
-                                        if medium:
-                                            mg.atomic(PRIVATE / "connections.json", data)
-                                else:
-                                    mg.atomic(PRIVATE / "connections.json", data)
-                                last_trace = seq
+                                save_state(state)
                             except OSError:
-                                pass
+                                pass  # Optional diagnostic reporting must not break connectivity.
                     if now >= next_update and (update_thread is None or not update_thread.is_alive()):
                         next_update = now + 300
                         update_thread = threading.Thread(target=update_geo, daemon=True)
@@ -533,7 +954,7 @@ def supervise(label, tun):
                             save_state(state)
                             continue
                         pending_id = handled_id
-                        state.update(phase="switching", switch_target=target)
+                        state.update(phase="switching", authenticated=False, switch_target=target)
                         save_state(state)
                         break
                     if now >= next_check:
@@ -544,21 +965,23 @@ def supervise(label, tun):
                                 candidate = read_node(selected)
                                 check_config(make_configs(candidate[1], network, tun, uuid.uuid4().hex)[0])
                                 next_node = candidate
-                                state.update(phase="reloading")
+                                state.update(phase="reloading", authenticated=False)
                                 save_state(state)
                                 break
                         except (KeyError, OSError, ValueError, RuntimeError, sp.SubprocessError) as e:
                             if state.get("policyError") != str(e):
                                 state["policyError"] = str(e)[:350]
                                 save_state(state)
+            if next_node is None:
+                mark_stopping(state, "hold" if channel else "retire")
             if channel:
                 if any(p.poll() is not None for p in children):
                     raise RuntimeError("A child exited during the disconnect request.")
                 if channel.request("HOLD") != "STOPPING":
                     raise RuntimeError("Could not seal TUN before normal stop.")
+                state["guard"] = "STOPPING"
             if next_node is None:
                 normal_stop = True
-                state["phase"] = "stopped"
                 break
 
             # HOLD has removed live TUN exceptions. NEXT keeps the same persistent
@@ -568,9 +991,8 @@ def supervise(label, tun):
             children.clear()
             state.pop("sing", None)
             state.pop("omhy", None)
-            if win.WaitForSingleObject(event, 0) == 0:
+            if stop_requested(event, scoped_event, tun, 0):
                 normal_stop = True
-                state["phase"] = "stopped"
                 break
             if channel:
                 if channel.request("NEXT") != "ARMING":
@@ -579,30 +1001,44 @@ def supervise(label, tun):
             selected, node = next_node
             save_state(state)
     except Exception as exc:
-        state.update(phase="error", error=str(exc))
-        if pending_id:
-            state["switch_result"] = {"id": pending_id, "ok": False, "error": str(exc)}
+        record_supervisor_error(state, exc, pending_id)
     finally:
         try:
-            if channel and not normal_stop:
-                channel.close()  # lease loss withdraws live exceptions; persistent blocks stay
-                channel = None
-            for child in reversed(children):
-                stop_child(child)
-            if channel and normal_stop and channel.request("RELEASE") != "IDLE":
-                raise RuntimeError("Explicit SGFG network recovery is required.")
+            if normal_stop:
+                finish_normal_stop(state, children, channel)
+            else:
+                if channel:
+                    channel.close()  # lease loss withdraws live exceptions; persistent blocks stay
+                    channel = None
+                for child in reversed(children):
+                    stop_child(child)
         except Exception as exc:
-            state.update(phase="error", error=str(exc))
+            if state.get("phase") != "error":
+                record_supervisor_error(state, exc, pending_id)
         finally:
-            if channel:
-                channel.close()
-            if job:
-                K.CloseHandle(job)
-            if tun:
-                state["guard"] = guard.status()
             try:
+                if channel:
+                    try:
+                        channel.close()
+                    except OSError as exc:
+                        if state.get("phase") != "error":
+                            record_supervisor_error(state, exc, pending_id)
+                if job:
+                    K.CloseHandle(job)
+                if tun:
+                    if state.get("phase") != "stopped":
+                        state["guard"] = guard.status()
+                    if armed_index is not None:
+                        # Optional diagnostics run AFTER Guard isolate/release and
+                        # child-job teardown, and remove only this session's file.
+                        try:
+                            mg.cleanup_tun_traces(sys.modules[__name__], state["session"])
+                        except OSError:
+                            pass
                 save_state(state)
             finally:
+                if scoped_event:
+                    K.CloseHandle(scoped_event)
                 K.CloseHandle(event)
 
 
@@ -621,10 +1057,17 @@ def main():
     parser.add_argument("action", nargs="?", default="start", choices=["start", "stop", "status", "check", "serve", "recover", "switch"])
     parser.add_argument("--node", type=lambda v: mg.node_id(v.upper()))
     parser.add_argument("--tun", action="store_true")
+    parser.add_argument("--stop-identity", nargs=2, metavar=("SESSION", "GENERATION"))
+    parser.add_argument("--local-session")
     argv = sys.argv[1:]
     if len(argv) == 2 and argv[0] == "switch" and not argv[1].startswith("--"):
         argv = ["switch", "--node", argv[1]]
     args = parser.parse_args(argv)
+    if args.stop_identity and (args.action != "stop" or not args.tun or
+                               any(session_id(x) is None for x in args.stop_identity)):
+        parser.error("--stop-identity requires stop --tun and two exact session IDs.")
+    if args.local_session is not None and (args.action != "stop" or args.tun or session_id(args.local_session) is None):
+        parser.error("--local-session requires local stop and an exact session ID.")
     if args.action == "switch":
         if not args.node or args.tun:
             parser.error("Use SGFG.cmd switch NODE.")
@@ -651,46 +1094,21 @@ def main():
         if not exe.is_file():
             raise RuntimeError("Install SGFG Desktop before starting TUN.")
         return sp.call([str(exe), "start-tun", args.node or read_node(None)[0]])
-    if args.action == "stop" and not ctypes.windll.shell32.IsUserAnAdmin() and guard.status() in ("ARMING","ACTIVE","STOPPING"):
-        return sp.call([str(guard.INSTALLED / "SGFG-Desktop.exe"), "stop-tun"])
-    event = active_event(write=args.action=="stop")
     if args.action == "stop":
-        if event:
-            try:
-                if not K.SetEvent(event):
-                    raise ctypes.WinError(ctypes.get_last_error())
-            finally:
-                K.CloseHandle(event)
-            until = time.monotonic() + 45
-            while time.monotonic() < until:
-                handle = active_event()
-                if not handle:
-                    break
-                K.CloseHandle(handle)
-                time.sleep(0.15)
-            else:
-                raise RuntimeError("The active supervisor has not yet stopped.")
-        g = guard.status()
-        if g == "LOCKED":
-            print("Proxy stopped. TUN quarantine remains; use SGFG.cmd recover for explicit recovery.")
-            return 2
-        print("SGFG local session stopped.")
-        return 0
+        before = normalized_guard(guard.status())
+        if args.local_session is not None:
+            return stop_local(before, expected_local=args.local_session)
+        if args.tun or before in TUN_STOP_GUARDS:
+            expected = current_protected_target(before, tuple(args.stop_identity) if args.stop_identity else None)
+            if not ctypes.windll.shell32.IsUserAnAdmin():
+                return sp.call([str(guard.INSTALLED / "SGFG-Desktop.exe"), "stop-tun", *expected])
+            return stop_protected(expected)
+        return stop_local(before)
+    event = active_event(write=False)
     if args.action == "status":
         if event:
             K.CloseHandle(event)
-        snapshot = read_state()
-        if not event and snapshot.get("phase") in ("starting", "running"):
-            snapshot["phase"] = "stopped"
-        observed = guard.status()
-        if observed in ("ACTIVE","ARMING","STOPPING","LOCKED"):
-            try:
-                machine = json.loads((guard.SHARED / "tun-status.json").read_text(encoding="utf-8"))
-                if machine.get("mode") == "tun":
-                    snapshot = machine
-            except (OSError, ValueError):
-                pass
-        print(json.dumps({**snapshot, "active": bool(event), "guard": observed}, ensure_ascii=False))
+        print(json.dumps(session_status_snapshot(bool(event), guard.status()), ensure_ascii=False))
         return 0
     if event:
         K.CloseHandle(event)

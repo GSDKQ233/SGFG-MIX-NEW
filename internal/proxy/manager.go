@@ -21,7 +21,7 @@ const (
 	StateConnected
 )
 
-var errSelectingTransport = errors.New("正在探测节点，请等探测完成")
+var errSelectingTransport = errors.New("正在探测节点，请稍候再试")
 
 type StatusInfo struct {
 	State        string `json:"state"`
@@ -310,10 +310,10 @@ func (m *Manager) Connect() error {
 	defer m.mu.Unlock()
 
 	if m.tunQuarantine {
-		return errors.New("上次 TUN 没有正常退出，请先在偏好设置里解除隔离")
+		return errors.New("上次 TUN 没有正常结束，请先在「偏好设置 › TUN 分流」里解除隔离")
 	}
 	if m.state != StateIdle {
-		return errors.New("already connected")
+		return errors.New("已经连接")
 	}
 	if m.selecting {
 		return errSelectingTransport

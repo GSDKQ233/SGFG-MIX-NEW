@@ -238,7 +238,7 @@ func (m *Manager) watchTUN(f *filterhelper.Client) {
 	m.closeProxyLocked()
 	m.state = StateIdle
 	m.traffic.Freeze()
-	m.log("error", "TUN 控制连接中断，系统隔离状态尚未核实。请在偏好设置中恢复。")
+	m.log("error", "TUN 意外中断，隔离规则可能还在。可在「偏好设置 › TUN 分流 › 节点与运行」里解除隔离。")
 	m.emitState()
 }
 func (m *Manager) stopTUNLocked() error {

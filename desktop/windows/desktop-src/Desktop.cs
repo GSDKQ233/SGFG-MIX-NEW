@@ -38,7 +38,7 @@ namespace SgfgDesktop
         }
         internal ProtectedStopTarget(string session, string generation)
         {
-            if(!Valid(session)||!Valid(generation))throw new ArgumentException("Invalid protected Stop identity.");
+            if(!Valid(session)||!Valid(generation))throw new ArgumentException("断开目标无效，未发送断开请求。");
             Session=session; Generation=generation;
         }
         internal static ProtectedStopTarget Parse(string[] args,int count)
@@ -58,16 +58,16 @@ namespace SgfgDesktop
         internal static ProtectedStopTarget RequireLive(string guard,Dictionary<string,object> state,ProtectedStopTarget expected)
         {
             if(!IsLiveGuard(guard))
-                throw new InvalidOperationException("The requested protected TUN session is no longer active. No Stop was sent.");
+                throw new InvalidOperationException("要断开的 TUN 连接已经不在运行，未发送断开请求。");
             if(Field(state,"mode")!="tun"||!IsLivePhase(Field(state,"phase")))
-                throw new InvalidOperationException("The current protected TUN identity is unavailable. Refresh status before Stop.");
+                throw new InvalidOperationException("无法确认当前的 TUN 连接，请刷新状态后再断开。");
             string sid=Field(state,"session"),gen=Field(state,"generation");
             if(!Valid(sid)||!Valid(gen))
-                throw new InvalidOperationException("The protected TUN generation is not ready. Refresh status before Stop.");
+                throw new InvalidOperationException("TUN 连接还没准备好，请刷新状态后再断开。");
             var current=new ProtectedStopTarget(sid,gen);
             if(expected!=null&&(!String.Equals(current.Session,expected.Session,StringComparison.Ordinal)||
                 !String.Equals(current.Generation,expected.Generation,StringComparison.Ordinal)))
-                throw new InvalidOperationException("The protected TUN session changed. No Stop was sent.");
+                throw new InvalidOperationException("TUN 连接已经换了一次，未发送断开请求。请刷新状态后再试。");
             return current;
         }
     }

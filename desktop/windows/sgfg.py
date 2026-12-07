@@ -358,7 +358,7 @@ class StopEventSecurity(ctypes.Structure):
 
 def stop_event_name(session, generation=None):
     if session_id(session) is None or (generation is not None and session_id(generation) is None):
-        raise ValueError("Invalid SGFG Stop identity.")
+        raise ValueError("断开目标无效，未发送断开请求。")
     if generation is None:
         return EVENT + "-ProxyStop-" + session
     return EVENT + "-ProtectedStop-" + session + "-" + generation
@@ -387,7 +387,7 @@ def create_stop_event(session, generation=None):
         raise ctypes.WinError(error)
     if error == 183:  # Never accept a pre-existing, potentially foreign object.
         K.CloseHandle(handle)
-        raise RuntimeError("The scoped SGFG Stop event already exists.")
+        raise RuntimeError("断开信号已被占用，未发送断开请求。")
     return handle
 
 
@@ -403,10 +403,12 @@ def stop_requested(liveness, scoped, tun, timeout):
         if outcome in (0, 1):
             return True
     if outcome != 258:  # WAIT_TIMEOUT
-        raise RuntimeError("Unable to monitor the SGFG Stop event.")
+        raise RuntimeError("无法监听断开信号。")
     return False
 
 
+GUARD_TEXT = {"ACTIVE": "TUN 保护中", "ARMING": "启用保护中", "STOPPING": "正在断开", "LOCKED": "网络已隔离",
+              "OFFLINE": "未运行", "UNAVAILABLE": "不可用"}
 TUN_STOP_GUARDS = frozenset(("ARMING", "ACTIVE", "STOPPING"))
 PROTECTED_GUARDS = TUN_STOP_GUARDS | {"LOCKED"}
 LIVE_PHASES = frozenset(("starting", "running", "switching", "reloading", "stopping"))
@@ -439,15 +441,15 @@ def protected_stop_receipt(machine):
 
 def stop_verdict(observed, installed, was_active, protected, expected, receipt):
     if observed == "LOCKED":
-        return 2, "SGFG TUN quarantine remains. Use explicit Recover Network after the supervisor and adapter stop."
+        return 2, "网络仍处于隔离状态。等连接进程和虚拟网卡都停止后，请手动点「恢复网络」。"
     if observed != "IDLE" and (installed or observed != "OFFLINE"):
-        return 1, "SGFG stop is not confirmed. Guard state: " + observed + ". Check status before retrying or recovering."
+        return 1, "未能确认已断开，守护服务状态：" + GUARD_TEXT.get(observed, observed) + "。请先查看状态，再决定重试或恢复网络。"
     if was_active and protected:
         completed = protected_stop_receipt(receipt)
         if (expected is None or completed is None or completed["session"] != expected[0] or
                 (expected[1] is not None and completed["generation"] != expected[1])):
-            return 1, "SGFG Guard is IDLE, but clean shutdown of the requested protected session was not verified."
-    return 0, "SGFG local session stopped." if was_active else "No local SGFG session is running."
+            return 1, "守护服务已就绪，但未能确认这次 TUN 连接已正常关闭。"
+    return 0, "本机连接已断开。" if was_active else "当前没有本机连接。"
 
 
 def normalized_guard(observed):
@@ -480,13 +482,13 @@ def known_local_proxy(snapshot):
 
 def current_protected_target(observed, expected=None):
     if ROOT != guard.INSTALLED or observed not in TUN_STOP_GUARDS:
-        raise RuntimeError("The requested protected TUN session is no longer active. No Stop was sent.")
+        raise RuntimeError("要断开的 TUN 连接已经不在运行，未发送断开请求。")
     machine = safely_read_state(tun=True)
     current = stop_identity(machine)
     if current is None or current[1] is None or machine.get("phase") not in LIVE_PHASES:
-        raise RuntimeError("The protected TUN generation is not ready. Refresh status before Stop.")
+        raise RuntimeError("TUN 连接还没准备好，请刷新状态后再断开。")
     if expected is not None and current != expected:
-        raise RuntimeError("The protected TUN session changed. No Stop was sent.")
+        raise RuntimeError("TUN 连接已经换了一次，未发送断开请求。请刷新状态后再试。")
     return current
 
 
@@ -498,7 +500,7 @@ def wait_for_stop_event_close():
             return
         K.CloseHandle(handle)
         time.sleep(0.15)
-    raise RuntimeError("The active supervisor has not yet stopped.")
+    raise RuntimeError("连接进程还没有退出，请稍后查看状态。")
 
 
 def report_stop(installed, was_active, protected=False, expected=None):
@@ -516,18 +518,18 @@ def signal_stop(handle):
 
 def stop_protected(expected):
     if ROOT != guard.INSTALLED or not ctypes.windll.shell32.IsUserAnAdmin():
-        raise RuntimeError("Protected Stop requires the installed, elevated SGFG Desktop.")
+        raise RuntimeError("断开 TUN 需要已安装的 SGFG 桌面版并取得管理员授权。")
     if not expected or len(expected) != 2 or not all(session_id(x) is not None for x in expected):
-        raise ValueError("Invalid protected Stop identity.")
+        raise ValueError("断开目标无效，未发送断开请求。")
     event = active_event(write=False)
     if not event:
-        raise RuntimeError("No local event for the requested protected TUN. No Stop was sent.")
+        raise RuntimeError("找不到要断开的 TUN 连接，未发送断开请求。")
     target = None
     try:
         current_protected_target(normalized_guard(guard.status()), expected)
         target = active_event(write=True, name=stop_event_name(*expected))
         if not target:
-            raise RuntimeError("The requested protected Stop event is no longer available.")
+            raise RuntimeError("TUN 连接的断开信号已经失效，请刷新状态后再试。")
         # The open scoped handle can only refer to that exact account and
         # generation, even if the latest machine state changes after this check.
         signal_stop(target)
@@ -545,7 +547,7 @@ def stop_local(before, expected_local=None):
     was_active = bool(event)
     if not event:
         if expected_local is not None:
-            raise RuntimeError("The requested local proxy is no longer active. No Stop was sent.")
+            raise RuntimeError("要断开的本机代理已经不在运行，未发送断开请求。")
         return report_stop(installed, was_active)
     target = None
     try:
@@ -554,11 +556,11 @@ def stop_local(before, expected_local=None):
         local_now = known_local_proxy(local)
         if installed:
             if before in TUN_STOP_GUARDS or observed in TUN_STOP_GUARDS:
-                raise RuntimeError("The protected session changed before Stop; use its protected Stop control.")
+                raise RuntimeError("当前连接已切换为 TUN，请用 TUN 的断开按钮。")
             if not local_now or (expected_local is not None and observed != "IDLE"):
-                raise RuntimeError("Cannot confirm the current local proxy. No Stop was sent.")
+                raise RuntimeError("无法确认当前的本机代理，未发送断开请求。")
         if expected_local is not None and (not local_now or local.get("session") != expected_local):
-            raise RuntimeError("The local proxy session changed. No Stop was sent.")
+            raise RuntimeError("本机代理已经换了一次，未发送断开请求。请刷新状态后再试。")
         if local_now:
             target = active_event(write=True, name=stop_event_name(local["session"]))
         elif not installed and expected_local is None:
@@ -566,7 +568,7 @@ def stop_local(before, expected_local=None):
             # event. Standalone mode cannot create protected TUN.
             target = active_event(write=True)
         if not target:
-            raise RuntimeError("The requested local Stop event is no longer available.")
+            raise RuntimeError("本机代理的断开信号已经失效，请刷新状态后再试。")
         signal_stop(target)
     finally:
         if target:
@@ -636,11 +638,11 @@ def finish_normal_stop(state, children, channel):
         stop_child(child)
     if state.get("mode") == "tun" and channel is None:
         mark_stopping(state, "release")
-        raise RuntimeError("Protected TUN has no verified Guard lease to release.")
+        raise RuntimeError("守护服务里没有可释放的 TUN 保护，请查看状态。")
     if channel:
         mark_stopping(state, "release")
         if channel.request("RELEASE") != "IDLE":
-            raise RuntimeError("Guard did not confirm IDLE after RELEASE.")
+            raise RuntimeError("已请求解除保护，但守护服务没有回到就绪状态。请查看状态。")
         state["guard"] = "IDLE"  # Authenticated acknowledgement on the original lease.
     state.update(phase="stopped", authenticated=False, stopStage="complete")
 

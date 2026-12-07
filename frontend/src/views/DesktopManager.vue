@@ -132,7 +132,7 @@ function connection(action:string) {
  }
  const stop=action==='stop'?desktopStatus.stopRequest():undefined
  if(action==='stop'&&!stop){
-   tell('无法确认当前连接身份，未发送断开请求。',true);void desktopStatus.refresh();return
+   tell('无法确认要断开的连接，未发送断开请求。',true);void desktopStatus.refresh();return
  }
  const protectedStop=stop?.mode==='tun'
  void run('更新连接状态',async()=>{

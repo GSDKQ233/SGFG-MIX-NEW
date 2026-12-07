@@ -14,7 +14,6 @@ import tempfile
 import threading
 import time
 import urllib.request
-import uuid
 
 TAGS = ("geoip-cn", "geoip-private", "geoip-cloudflare", "geosite-cn", "geosite-private")
 API = "https://api.github.com/repos/MetaCubeX/meta-rules-dat"

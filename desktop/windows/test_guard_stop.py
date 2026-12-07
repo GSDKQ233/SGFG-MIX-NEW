@@ -106,7 +106,7 @@ class StopSupervisorTests(unittest.TestCase):
         with patch.object(self.sg.time, "sleep"), contextlib.redirect_stderr(result):
             code = self.sg.stop_protected(self.expected)
         self.assertEqual(code, 1)
-        self.assertIn("UNAVAILABLE", result.getvalue())
+        self.assertIn("不可用", result.getvalue())
         self.sg.K.SetEvent.assert_called_once_with(456)
         self.assertEqual(self.sg.guard.status.call_count, 3)
 
@@ -131,7 +131,7 @@ class StopSupervisorTests(unittest.TestCase):
         self.sg.read_state = Mock(side_effect=lambda tun: calls.append(("read", tun)) or (state() if tun else current))
         with contextlib.redirect_stdout(io.StringIO()) as result:
             self.assertEqual(self.sg.stop_local("IDLE"), 0)
-        self.assertIn("local session stopped", result.getvalue())
+        self.assertIn("本机连接已断开", result.getvalue())
         self.assertEqual(calls, [("open", False, None), "guard", ("read", False), ("open", True, scoped),
                                  ("open", False, None), "guard"])
         self.sg.K.SetEvent.assert_called_once_with(456)
@@ -141,7 +141,7 @@ class StopSupervisorTests(unittest.TestCase):
         self.sg.K.SetEvent = Mock()
         self.sg.guard.status.return_value = "IDLE"
         self.sg.read_state = Mock(return_value=state(mode="proxy", guard="IDLE"))
-        with self.assertRaisesRegex(RuntimeError, "no longer active"):
+        with self.assertRaisesRegex(RuntimeError, "不在运行"):
             self.sg.stop_protected(self.expected)
         self.sg.active_event.assert_called_once_with(write=False)
         self.sg.K.SetEvent.assert_not_called()
@@ -154,7 +154,7 @@ class StopSupervisorTests(unittest.TestCase):
                 self.sg.K.SetEvent.reset_mock()
                 self.sg.guard.status.return_value = "ACTIVE"
                 self.sg.read_state = Mock(return_value=live)
-                with self.assertRaisesRegex(RuntimeError, "changed|not ready"):
+                with self.assertRaisesRegex(RuntimeError, "换了一次|还没准备好"):
                     self.sg.stop_protected(self.expected)
                 self.sg.active_event.assert_called_once_with(write=False)
                 self.sg.K.SetEvent.assert_not_called()
@@ -180,7 +180,7 @@ class StopSupervisorTests(unittest.TestCase):
         self.sg.guard.status.return_value = "IDLE"
         self.sg.read_state = Mock(return_value=state(mode="proxy", guard="IDLE", session="a" * 32))
         self.sg.active_event = Mock(return_value=123)
-        with self.assertRaisesRegex(RuntimeError, "session changed"):
+        with self.assertRaisesRegex(RuntimeError, "本机代理已经换了一次"):
             self.sg.stop_local("IDLE", expected_local=SESSION)
         self.sg.active_event.assert_called_once_with(write=False)
         self.sg.K.SetEvent.assert_not_called()
@@ -194,7 +194,7 @@ class StopSupervisorTests(unittest.TestCase):
     def test_same_cohort_arguments_without_actual_elevation_do_not_authorize_stop(self):
         self.sg.ctypes.windll.shell32.IsUserAnAdmin.return_value = False
         self.sg.active_event = Mock()
-        with self.assertRaisesRegex(RuntimeError, "elevated"):
+        with self.assertRaisesRegex(RuntimeError, "管理员授权"):
             self.sg.stop_protected(self.expected)
         self.sg.active_event.assert_not_called()
         self.sg.K.SetEvent.assert_not_called()
@@ -214,7 +214,7 @@ class StopSupervisorTests(unittest.TestCase):
         self.sg.K.CreateEventW.return_value = 456
         with patch.object(ctypes, "set_last_error", Mock(), create=True), patch.object(ctypes, "get_last_error",
                 lambda: old.code, create=True):
-            with self.assertRaisesRegex(RuntimeError, "already exists"):
+            with self.assertRaisesRegex(RuntimeError, "已被占用"):
                 self.sg.create_stop_event(*self.expected)
         self.assertEqual(statuses, ["O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)"])
         self.sg.K.CloseHandle.assert_called_once_with(456)
@@ -316,7 +316,7 @@ class StopSupervisorTests(unittest.TestCase):
                 self.assertEqual(self.sg.stop_verdict(observed, True, True, True, self.expected, self.clean)[0], 1)
         code, message = self.sg.stop_verdict("LOCKED", True, False, False, None, {})
         self.assertEqual(code, 2)
-        self.assertIn("explicit Recover Network", message)
+        self.assertIn("恢复网络", message)
         self.assertEqual(self.sg.stop_verdict("IDLE", True, False, False, None, {})[0], 0)
         self.assertEqual(self.sg.stop_verdict("OFFLINE", False, True, False, None, {})[0], 0)
 

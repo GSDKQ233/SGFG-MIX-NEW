@@ -122,8 +122,8 @@ export function createDesktopConnection(read: () => Promise<State>, changed: (s:
     const connectionError = s?.phase === 'error' && typeof s.error === 'string' && !oldProxyFault
       && (!awaitingStop || s.mode === 'tun' || s.localProxyActive === true
         || (proxyFault && !sameProxyFault(proxyFault,stop?.priorProxyFault))) ? s.error : undefined
-    const stopNotice = stop?.outcome === 'failed' ? '上次 TUN 断开请求失败，未确认正常停止。'
-      : stop?.outcome === 'succeeded' ? '上次 TUN 断开未取得同会话、同代次的完成回执。' : undefined
+    const stopNotice = stop?.outcome === 'failed' ? '上次 TUN 断开请求失败，没能确认已经停止。'
+      : stop?.outcome === 'succeeded' ? '没有收到这次 TUN 断开的确认，请刷新状态后再看。' : undefined
     // Node selection is only a preference while idle. With a live generic
     // Event it would switch the active connection, so demand a known scope.
     const canSelectNode = !!s && stop?.outcome !== 'requested' && (s.active === false || (
@@ -147,7 +147,7 @@ export function createDesktopConnection(read: () => Promise<State>, changed: (s:
     const local = isCurrentLocal(s)
     const tun = s.mode === 'tun' && guard === 'ACTIVE'
     if (s.phase === 'error' && !oldProxyFault)
-      return result('fault',quiescent(s) && stop ? '当前未连接' : '连接异常',
+      return result('fault',quiescent(s) && stop ? '已断开 · 等待确认' : '连接异常',
         {canStart:quiescent(s),short:stop ? '断开待确认' : '连接异常'})
     if ((tun || local) && s.active === true && s.phase === 'running' && s.authenticated === true
         && id && generationKnown(s) && typeof s.node === 'string' && s.node) {
@@ -162,7 +162,7 @@ export function createDesktopConnection(read: () => Promise<State>, changed: (s:
     if (guard === 'ACTIVE')
       return result('unknown','受保护 TUN 状态待确认',{short:'TUN 待确认'})
     if (quiescent(s) && !protectedFence) {
-      if (stop) return result('unknown','当前未连接',{short:'断开待确认',canStart:true})
+      if (stop) return result('unknown','已断开 · 等待确认',{short:'断开待确认',canStart:true})
       return result('idle','已断开',{short:'',canStart:true})
     }
     return result('unknown',protectedFence || stop ? 'TUN 停止尚未确认' : '连接状态未知',

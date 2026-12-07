@@ -88,7 +88,7 @@ func desktopStopArgs(action, payload string) ([]string, error) {
 		Generation string `json:"generation"`
 	}
 	if json.Unmarshal([]byte(payload), &target) != nil || !desktopSessionID.MatchString(target.Session) {
-		return nil, errors.New("连接会话不明确，未发送断开请求。")
+		return nil, errors.New("无法确认要断开的连接，未发送断开请求。")
 	}
 	if action == "stop-tun" && desktopSessionID.MatchString(target.Generation) {
 		return []string{"stop-tun", target.Session, target.Generation}, nil
@@ -96,7 +96,7 @@ func desktopStopArgs(action, payload string) ([]string, error) {
 	if action == "stop" && target.Generation == "" {
 		return []string{"stop", "--local-session", target.Session}, nil
 	}
-	return nil, errors.New("连接代次或断开模式不明确，未发送断开请求。")
+	return nil, errors.New("无法确认断开方式，未发送断开请求。")
 }
 
 func desktopCommandFailure(action string, code int, stderr []byte, err error) (string, error) {

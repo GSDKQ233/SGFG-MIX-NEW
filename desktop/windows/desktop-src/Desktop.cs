@@ -963,7 +963,7 @@ namespace SgfgDesktop
                     view.Phase=="reloading"?"正在重载规则":
                     guard=="ARMING"||guard=="STOPPING"?GuardText(guard):PhaseText(view.Phase);
             else if(!view.Active&&view.Available) text="未连接 · 守护服务就绪";
-            else if(guard=="ACTIVE") text="TUN 保护中 · 未确认本机会话";
+            else if(guard=="ACTIVE") text="TUN 保护中 · 连接来源未确认";
             else text="未确认当前连接 · 请查看状态";
             headline.Text = text;
             var tip="SGFG · "+text+(view.Connected&&!busy?Detail(state):String.Empty);

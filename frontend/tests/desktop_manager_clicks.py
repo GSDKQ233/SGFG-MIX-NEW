@@ -108,7 +108,7 @@ def clicks(dist):
                 state.pop("lastProtectedStop", None)
                 state.update(node=data["id"], session=f"{serial:032x}", generation=f"{100 + serial:032x}")
         return reply(route, {"status": state, "summary": summary, "flows": {"rows": [], "reason": reason},
-                             "test-route": {"result": "TLS 1.3 · HTTP 200", "outbound": "尚无内核证据",
+                             "test-route": {"result": "TLS 1.3 · HTTP 200", "outbound": "出口未确认",
                                             "reason": reason, "id": ""}}.get(action, {}))
 
     with sync_playwright() as pw:
@@ -161,7 +161,7 @@ def clicks(dist):
             expect(page.get_by_text("即使已启用 TUN", exact=False)).to_be_visible()
             page.get_by_placeholder("例如 223.5.5.5").fill("test.example")
             button("经本地 SOCKS 测试 HTTPS").click()
-            expect(page.locator(".result strong")).to_contain_text("本地 SOCKS：TLS 1.3 · HTTP 200  →  尚无内核证据")
+            expect(page.locator(".result strong")).to_contain_text("本地 SOCKS：TLS 1.3 · HTTP 200  →  出口未确认")
             cancelled.clear()
             tab("连接").click()
             button("断开").click()

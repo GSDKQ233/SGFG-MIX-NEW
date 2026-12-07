@@ -534,7 +534,7 @@ class Connections:
                 tag = re.search(r"outbound/\w+\[(omhy|direct)\]", msg)[1]
                 row.update(outbound=tag, result="已选出口")
                 if not row["rule"]:
-                    row["rule"] = "内核未报告可关联的规则编号"
+                    row["rule"] = "未报告命中规则"
             elif "ERROR" in line[:found.start()] or re.search(r"\b(error|failed|refused|timeout|unreachable)\b", msg, re.I):
                 row["result"] = "连接出错"
             elif "connection closed" in msg.lower():
@@ -590,7 +590,7 @@ def publish_connections(sg, state, trace, published):
         scope = sg.guard.filtered_user_for_status() if sg.ctypes.windll.shell32.IsUserAnAdmin() else contextlib.nullcontext(True)
         with scope as ordinary:
             if not ordinary:
-                raise PermissionError("不能以普通权限发布连接证据。")
+                raise PermissionError("需要管理员权限才能写入连接记录。")
             atomic(sg.PRIVATE / "connections.json", payload)
     return seq  # A vetoed/failed publication never acknowledges this sequence.
 
@@ -622,7 +622,7 @@ def read_connections(sg, state):
     if not state:
         return empty("没有可读取的活动连接会话。")
     if state.get("traceStatus") == "write-error":
-        return empty("当前会话未能写入连接证据，正在重试。")
+        return empty("这次连接的记录暂时没有写入，正在重试。")
     tun = state["mode"] == "tun"
     path = tun_trace_path(sg, state["session"]) if tun else sg.PRIVATE / "connections.json"
     try:
@@ -638,15 +638,15 @@ def read_connections(sg, state):
         if not all(isinstance(r, dict) for r in data["rows"]):
             raise ValueError()
         if any(data.get(k) != state[k] for k in ("session", "generation")):
-            return empty("尚无本次会话及当前节点的连接证据。")
+            return empty("还没有本次会话在当前节点上的连接记录。")
         return {"session": data["session"], "generation": data["generation"], "rows": data["rows"],
-                "reason": "" if data["rows"] else "已读取当前快照，内核尚无可展示的连接。"}
+                "reason": "" if data["rows"] else "目前没有可显示的连接。"}
     except FileNotFoundError:
-        return empty("尚未收到当前会话的连接证据快照。")
+        return empty("还没收到本次会话的连接记录。")
     except OSError:
-        return empty("当前 Windows 账号无法读取或解密连接证据。" if tun else "当前 Windows 账号无法读取连接证据。")
+        return empty("当前 Windows 账号无法读取或解密连接记录。" if tun else "当前 Windows 账号无法读取连接记录。")
     except (ValueError, RecursionError):
-        return empty("连接证据格式无效或超出限制。")
+        return empty("连接记录格式不对或过大，无法读取。")
 
 
 def matched_probe(rows, host, port, started):
@@ -852,7 +852,7 @@ def test_route(sg, host):
         latest = sg.read_state(tun=state["mode"] == "tun")
         if not isinstance(latest, dict) or latest.get("phase") != "running" or any(
                 latest.get(k) != state[k] for k in ("session", "generation", "mode")):
-            reason = "探测期间会话或节点已改变，未归属到任何出口。"
+            reason = "测试期间连接或节点已改变，无法判断这次走了哪个出口。"
             break
         data = read_connections(sg, latest)
         found = matched_probe(data["rows"], host, port, started)
@@ -860,12 +860,12 @@ def test_route(sg, host):
             # The request may have overlapped a node switch, stop, or core restart.
             current = diagnostic_state(sg)
             if any(current.get(k) != state[k] for k in ("session", "generation", "mode")):
-                reason = "探测期间会话或节点已改变，未归属到任何出口。"
+                reason = "测试期间连接或节点已改变，无法判断这次走了哪个出口。"
                 break
             return {"result": result, "outbound": found["outbound"], "reason": found.get("rule", ""), "id": found.get("id", "")}
-        reason = data["reason"] or "已收到内核快照，但没有与本次 SOCKS 请求匹配的出口记录。"
+        reason = data["reason"] or "已收到连接记录，但没有找到这次请求走的出口。"
         time.sleep(.15)
-    return {"result": result, "outbound": "尚无内核证据", "reason": reason, "id": ""}
+    return {"result": result, "outbound": "出口未确认", "reason": reason, "id": ""}
 
 
 def sync_protected(sg):

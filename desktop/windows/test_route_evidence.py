@@ -257,7 +257,7 @@ class EvidenceTests(unittest.TestCase):
     def test_resolver_or_absent_rule_index_is_not_evidence_of_final_rule(self):
         self.trace.configure({"route": {"rules": [{}, {}, {}, {"domain_regex":[".*"],"action":"resolve"}], "final":"omhy"}}, True)
         self.collect()
-        self.assertEqual(self.trace.snapshot()[1][0]["rule"], "内核未报告可关联的规则编号")
+        self.assertEqual(self.trace.snapshot()[1][0]["rule"], "未报告命中规则")
 
     def mock_probe(self, current, *, snapshot=None):
         sock = Mock()
@@ -271,7 +271,7 @@ class EvidenceTests(unittest.TestCase):
               patch.object(ssl, "create_default_context", return_value=ctx),
               patch.object(mg, "diagnostic_state", side_effect=[self.state, current]),
               patch.object(self.sg, "read_state", return_value=self.state),
-              patch.object(mg, "read_connections", return_value=snapshot or {"rows":[],"reason":"尚未收到快照。"}),
+              patch.object(mg, "read_connections", return_value=snapshot or {"rows":[],"reason":"还没收到本次会话的连接记录。"}),
               patch.object(mg.time, "monotonic", side_effect=[0,1,4]),
               patch.object(mg.time, "sleep", return_value=None)):
             return mg.test_route(self.sg, "app.example")
@@ -279,8 +279,8 @@ class EvidenceTests(unittest.TestCase):
     def test_tls_success_without_evidence_not_mislabeled_as_outbound(self):
         result = self.mock_probe(self.state)
         self.assertIn("HTTP 200", result["result"])
-        self.assertEqual(result["outbound"], "尚无内核证据")
-        self.assertIn("快照", result["reason"])
+        self.assertEqual(result["outbound"], "出口未确认")
+        self.assertIn("连接记录", result["reason"])
 
     def test_switch_during_https_probe_cannot_claim_previous_outbound(self):
         self.collect()
@@ -289,7 +289,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(self.mock_probe(self.state, snapshot=data)["outbound"], "omhy")
         changed = dict(self.state, generation="a"*32)
         result = self.mock_probe(changed, snapshot=data)
-        self.assertEqual(result["outbound"], "尚无内核证据")
+        self.assertEqual(result["outbound"], "出口未确认")
         self.assertIn("改变", result["reason"])
 
     def test_ipv6_is_socks5_atyp4_and_rep4_means_unreachable(self):

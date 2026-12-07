@@ -39,7 +39,9 @@ def socks_failure(version, code):
     # interface, remote node, or destination lacks usable IPv6.
     if code == 4:
         return OSError("SOCKS5 返回 4：目标主机不可达。")
-    return OSError("SOCKS5 返回 %d" % code)
+    reasons = {1: "代理服务器内部错误", 2: "规则不允许这次连接", 3: "网络不可达",
+               5: "连接被拒绝", 6: "连接超时", 7: "不支持该命令", 8: "不支持该地址类型"}
+    return OSError("SOCKS5 返回 %d：%s。" % (code, reasons.get(code, "未知错误")))
 
 
 def socks(port, key, command, host, remote_port):

@@ -42,15 +42,20 @@ def digest(value):
     return hashlib.sha256(encode(value)).hexdigest()
 
 
-def read(path, fallback, limit=2_000_000):
+def read_bytes(path, limit=2_000_000):
     try:
         with path.open("rb") as f:
             data = f.read(limit + 1)
     except FileNotFoundError:
-        return fallback
+        return None
     if len(data) > limit:
         raise ValueError("数据文件超过大小限制。")
-    return json.loads(data.decode("utf-8-sig"))
+    return data
+
+
+def read(path, fallback, limit=2_000_000):
+    data = read_bytes(path, limit)
+    return fallback if data is None else json.loads(data.decode("utf-8-sig"))
 
 
 def atomic(path, data, *, create_parent=True, temp_prefix=".sgfg-"):
@@ -159,6 +164,7 @@ class Profile:
     def __init__(self, base, data, engine):
         self.base, self.data, self.engine = Path(base), Path(data), Path(engine)
         self.policy_file, self.geo_file = self.data / "policy.json", self.data / "geo.json"
+        self._poll_cache = None  # (raw SHA-256, canonical revision), never credentials or rule contents
 
     def default_policy(self):
         r = read(self.base / "sing-box.json", {})["route"]
@@ -167,6 +173,23 @@ class Profile:
     def policy(self):
         item = read(self.policy_file, {})
         return verify_policy(item["current"]) if "current" in item else self.default_policy()
+
+    def poll_policy_revision(self):
+        """Observe the policy on every supervisor check without revalidating identical bytes."""
+        raw = read_bytes(self.policy_file)
+        if raw is not None:
+            fingerprint = hashlib.sha256(raw).digest()
+            if self._poll_cache is not None and fingerprint == self._poll_cache[0]:
+                return self._poll_cache[1]
+            # Validate precisely the bytes that were fingerprinted, not a second read.
+            record = json.loads(raw.decode("utf-8-sig"))
+            if "current" in record:
+                rev = digest(verify_policy(record["current"]))[:16]
+                self._poll_cache = (fingerprint, rev)
+                return rev
+        # The packaged/base template may change independently of policy.json.
+        self._poll_cache = None
+        return digest(self.default_policy())[:16]
 
     def geo(self):
         return {"active": BASE, "previous": "", "latest": "", "auto": True, "hours": 24, "checked": 0,
@@ -460,6 +483,14 @@ def _tcp_source_port(inbound, endpoint):
     return port
 
 
+_TRACE_LINE = re.compile(r"\[(\d+)\s+[^\]]+\]\s+(.+)")
+_TRACE_DEST = re.compile(r"inbound/(?:mixed\[(apps)\]|tun\[(tun-in)\]): inbound (packet )?connection to (.+)$")
+_TRACE_TARGET = re.compile(r"[\w.:%\[\]-]{1,300}")
+_TRACE_MATCH = re.compile(r"\bmatch\[(\d+)\]")
+_TRACE_OUT = re.compile(r"outbound/\w+\[(omhy|direct)\]: outbound (packet )?connection to ")
+_TRACE_ERROR = re.compile(r"\b(error|failed|refused|timeout|unreachable)\b", re.I)
+
+
 class Connections:
     """Track redacted routing evidence by sing-box connection ID, for the current session only."""
     def __init__(self):
@@ -469,6 +500,7 @@ class Connections:
         self.seq = 0
         self.offset = 1
         self.rules = []
+        self.rule_labels = {}
 
     def configure(self, config, tun):
         with self.lock:
@@ -477,14 +509,31 @@ class Connections:
             self.seq += 1
             self.offset = 3 if tun else 1
             self.rules = config["route"]["rules"][self.offset:]
+            self.rule_labels.clear()
+
+    def _rule_label(self, i):
+        # Only consulted under self.lock; labels are immutable for this generation.
+        # A frequently matched rule may contain hundreds of domains. Do not join
+        # that list again for every connection merely to display its first 100 chars.
+        if i not in self.rule_labels:
+            rule = self.rules[i]
+            action = rule.get("action", "route")
+            if action not in ("route", "reject"):
+                self.rule_labels[i] = None
+            else:
+                field = next((k for k in MATCHERS if k in rule), "rule")
+                label = "#%s  %s  %s" % (i + 1, field, ", ".join(rule.get(field, []))[:100])
+                self.rule_labels[i] = (label, action == "reject")
+        return self.rule_labels[i]
 
     def accept(self, line):
-        found = re.search(r"\[(\d+)\s+[^\]]+\]\s+(.+)", line)
+        found = _TRACE_LINE.search(line)
         if not found:
             return
         key, msg = found.groups()
         with self.lock:
-            origin = _INBOUND_ORIGIN.fullmatch(msg)
+            is_inbound = msg.startswith("inbound/")
+            origin = _INBOUND_ORIGIN.fullmatch(msg) if is_inbound else None
             if origin:
                 # A new flow may reuse an ID. A DNS flow may not emit a destination
                 # at all, so later messages must not update the previous row.
@@ -500,12 +549,12 @@ class Connections:
                         self.origins.pop(next(iter(self.origins)))
                 return
             row = self.rows.get(key)
-            inbound = re.match(r"inbound/(?:mixed\[(apps)\]|tun\[(tun-in)\]): inbound (packet )?connection to (.+)$", msg)
+            inbound = _TRACE_DEST.match(msg) if is_inbound else None
             if inbound:
                 tag = inbound[1] or inbound[2]
                 origin = self.origins.pop(key, None)
                 dst = inbound[4].strip()
-                if not re.fullmatch(r"[\w.:%\[\]-]{1,300}", dst):
+                if not _TRACE_TARGET.fullmatch(dst):
                     if self.rows.pop(key, None) is not None:
                         self.seq += 1
                     return
@@ -520,22 +569,20 @@ class Connections:
                 return
             elif "found process" in msg:
                 row["process"] = msg.split(": ")[-1].replace("\\", "/").rsplit("/", 1)[-1][:100]
-            elif re.search(r"\bmatch\[(\d+)\]", msg):
-                i = int(re.search(r"\bmatch\[(\d+)\]", msg)[1]) - self.offset
+            elif "match[" in msg and (matched := _TRACE_MATCH.search(msg)):
+                i = int(matched[1]) - self.offset
                 if 0 <= i < len(self.rules):
-                    rule = self.rules[i]
-                    if rule.get("action", "route") not in ("route", "reject"):
+                    info = self._rule_label(i)
+                    if info is None:
                         return  # A DNS resolution or sniff action does not choose the outbound.
-                    field = next((k for k in MATCHERS if k in rule), "rule")
-                    row["rule"] = "#%s  %s  %s" % (i + 1, field, ", ".join(rule.get(field, []))[:100])
-                    if rule.get("action") == "reject":
+                    row["rule"], rejected = info
+                    if rejected:
                         row.update(outbound="reject", result="已拒绝")
-            elif re.search(r"outbound/\w+\[(omhy|direct)\]: outbound (packet )?connection to ", msg):
-                tag = re.search(r"outbound/\w+\[(omhy|direct)\]", msg)[1]
-                row.update(outbound=tag, result="已选出口")
+            elif "outbound/" in msg and (matched := _TRACE_OUT.search(msg)):
+                row.update(outbound=matched[1], result="已选出口")
                 if not row["rule"]:
                     row["rule"] = "内核未报告可关联的规则编号"
-            elif "ERROR" in line[:found.start()] or re.search(r"\b(error|failed|refused|timeout|unreachable)\b", msg, re.I):
+            elif "ERROR" in line[:found.start()] or _TRACE_ERROR.search(msg):
                 row["result"] = "连接出错"
             elif "connection closed" in msg.lower():
                 if row["result"] == "已选出口":
@@ -544,8 +591,10 @@ class Connections:
                 return
             self.seq += 1
 
-    def snapshot(self):
+    def snapshot(self, published=None):
         with self.lock:
+            if self.seq == published:
+                return self.seq, None
             return self.seq, [dict(r) for r in reversed(self.rows.values())]
 
 
@@ -575,8 +624,8 @@ def cleanup_tun_traces(sg, session, *, previous=False):
 
 
 def publish_connections(sg, state, trace, published):
-    seq, rows = trace.snapshot()
-    if seq == published:
+    seq, rows = trace.snapshot(published)
+    if rows is None:
         return published
     payload = encode({"session": state["session"], "generation": state["generation"], "rows": rows})
     if state["mode"] == "tun":
@@ -891,5 +940,3 @@ def sync_protected(sg):
         # Never pass a user-writable binary rule-set to an elevated sing-box process.
         machine.update_geo(True, "http://127.0.0.1:%d" % sg.FRONT if sg.guard.status() == "ACTIVE" else None)
     return {"policy": digest(p)[:16], "geo": machine.geo()["active"]}
-
-

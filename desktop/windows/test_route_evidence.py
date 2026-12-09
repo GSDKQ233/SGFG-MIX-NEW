@@ -148,6 +148,42 @@ class EvidenceTests(unittest.TestCase):
         self.emit(119, tun + "to app.example:443")
         self.assertEqual(self.trace.rows["119"]["sourcePort"], 0)
 
+    def test_rule_display_is_reused_per_generation_and_recomputed_after_switch(self):
+        class Counted(list):
+            def __iter__(self):
+                self.visits += 1
+                return super().__iter__()
+        values = Counted(["app-%03d.example.invalid" % i for i in range(256)])
+        values.visits = 0
+        self.trace.configure({"route": {"rules": [{}, {"domain_suffix": values, "outbound": "omhy"}]}}, False)
+        expected = "#1  domain_suffix  " + ", ".join(list.__iter__(values))[:100]
+        for i in range(6):
+            self.emit(i, "inbound/mixed[apps]: inbound connection to app.example:443")
+            self.emit(i, "router: match[1] domain_suffix => route(omhy)")
+            self.assertEqual(self.trace.rows[str(i)]["rule"], expected)
+        self.assertEqual(values.visits, 1)
+        self.trace.configure({"route": {"rules": [{}, {}, {}, {"action": "reject", "domain": ["new.example"]}]}}, True)
+        self.emit(12, "inbound/tun[tun-in]: inbound connection to new.example:443")
+        self.emit(12, "router: match[3] domain => reject")
+        row = self.trace.rows["12"]
+        self.assertEqual((row["rule"], row["result"], row["outbound"]), ("#1  domain  new.example", "已拒绝", "reject"))
+
+    def test_unchanged_publication_does_not_even_clone_rows(self):
+        class NeverCopy(dict):
+            def values(self):
+                raise AssertionError("unchanged snapshot must not clone rows")
+        self.collect()
+        seq, first = self.trace.snapshot()
+        rows = self.trace.rows
+        self.trace.rows = NeverCopy(rows)
+        self.assertEqual(self.trace.snapshot(seq), (seq, None))
+        self.assertEqual(mg.publish_connections(self.sg, self.state, self.trace, seq), seq)
+        self.trace.rows = rows
+        self.emit("61", "connection closed")
+        fresh, following = self.trace.snapshot(seq)
+        self.assertGreater(fresh, seq)
+        self.assertEqual((first[0]["result"], following[0]["result"]), ("已选出口", "连接已结束"))
+
     def test_tun_stores_only_user_envelope_under_protected_root_and_reuses_sequence(self):
         self.collect()
         seq = mg.publish_connections(self.sg, self.state, self.trace, -1)

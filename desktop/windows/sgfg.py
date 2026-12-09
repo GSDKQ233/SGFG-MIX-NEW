@@ -958,7 +958,7 @@ def supervise(label, tun):
                     if now >= next_check:
                         next_check = now + 5
                         try:
-                            current = mg.digest(profile.policy())[:16] + "/" + profile.geo()["active"]
+                            current = profile.poll_policy_revision() + "/" + profile.geo()["active"]
                             if current != state["policyVersion"]:
                                 candidate = read_node(selected)
                                 check_config(make_configs(candidate[1], network, tun, uuid.uuid4().hex)[0])
